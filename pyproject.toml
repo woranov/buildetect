@@ -1,0 +1,28 @@
+[project]
+name = "buildetect"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "jupyterlab>=4.4.1",
+    "matplotlib>=3.10.1",
+    "numpy>=2.2.5",
+    "pandas>=2.2.3",
+    "pillow>=11.2.1",
+    "plotly>=6.0.1",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.11.7",
+]
+
+[tool.ruff.lint]
+select = ["F401", "TID252", "I"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["buildetect"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "parents"
