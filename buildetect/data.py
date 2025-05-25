@@ -34,6 +34,12 @@ def parse_date(filename: str) -> str:
 
 
 @cache
+def get_image_paths(images_dir: Path = DEFAULT_DATASET_DIR / "images", buffer_size: int = 0) -> list[Path]:
+    buffer_dir = images_dir / str(buffer_size)
+    return sorted(buffer_dir.glob("**/*.png"))
+
+
+@cache
 def get_image_metadata(
     building_data_path: Path = DEFAULT_DATASET_DIR / "dataset.csv",
     images_dir: Path = DEFAULT_DATASET_DIR / "images",
@@ -117,6 +123,13 @@ class ImageDataset(Dataset[ImageData]):
         self.dataset_dir = dataset_dir
         self.buffer_size = buffer_size
         self.transform = transform
+        self.metadata = get_image_metadata(
+            self.dataset_dir / "dataset.csv",
+            self.images_dir,
+        )
+        self._image_paths = get_image_paths(
+            self.images_dir, buffer_size=buffer_size
+        )
 
     @property
     def images_dir(self):
@@ -126,15 +139,11 @@ class ImageDataset(Dataset[ImageData]):
     def buffer_dir(self):
         return self.images_dir / str(self.buffer_size)
 
-    @cache
-    def _get_image_paths(self):
-        return sorted(self.buffer_dir.glob("**/*.png"))
-
     def __len__(self):
-        return len(self._get_image_paths())
+        return len(self._image_paths)
 
     def __getitem__(self, idx: int) -> ImageData:
-        img_path = self._get_image_paths()[idx]
+        img_path = self._image_paths[idx]
         img = Image.open(img_path).convert("RGB")
         img = self.transform(img)
 
@@ -142,10 +151,7 @@ class ImageDataset(Dataset[ImageData]):
         date = parse_date(img_path.name)
         filename = img_path.name
 
-        metadata = get_image_metadata(
-            self.dataset_dir / "dataset.csv", self.images_dir
-        )
-        metadata_row = metadata.loc[(building_id, date), :].iloc[0]
+        metadata_row = self.metadata.loc[(building_id, date), :].iloc[0]
 
         return {
             "image": img,
