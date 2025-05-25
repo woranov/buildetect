@@ -17,8 +17,47 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "kaleido==0.2.1",
     "ruff>=0.11.7",
 ]
+
+[project.optional-dependencies]
+cpu = [
+    "cmake>=3.26",
+    "ninja>=1.11.1.4",
+    "numpy>=2.2.5",
+    "packaging>=25.0",
+    "setuptools-scm>=8",
+    "torch>=2.6.0",
+    "torchvision>=0.20.0",
+    "wheel>=0.45.1",
+]
+cu126 = ["torch>=2.6.0", "torchvision>=0.20.0"]
+
+[tool.uv]
+conflicts = [
+    [
+        { extra = "cpu" },
+        { extra = "cu126" },
+    ]
+]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-cu126", extra = "cu126" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
 
 [tool.ruff.lint]
 select = ["F401", "TID252", "I"]
@@ -28,3 +67,8 @@ known-first-party = ["buildetect"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "parents"
+
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
