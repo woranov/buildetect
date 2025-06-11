@@ -1,0 +1,95 @@
+from os import PathLike
+from typing import Self
+
+import torch
+import torch.nn as nn
+import torchvision.models as models
+
+
+class ImageSequenceClassifier(nn.Module):
+    def __init__(
+        self,
+        reverse_chronological_order=True,
+        pretrained_cnn="resnet18",
+        cnn_trainable_layers=0,
+        lstm_hidden_dim=256,
+        lstm_layers=1,
+        lstm_bidirectional=True,
+    ):
+        super().__init__()
+
+        self.reverse_chronological_order = reverse_chronological_order
+
+        if pretrained_cnn == "resnet18":
+            cnn = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
+            self.cnn_output_dim = cnn.fc.in_features  # 512 for ResNet18
+            # Remove the final classification layer
+            self.cnn_features = nn.Sequential(*list(cnn.children())[:-1])
+        elif pretrained_cnn == "resnet50":
+            cnn = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
+            self.cnn_output_dim = cnn.fc.in_features  # 2048 for ResNet50
+            self.cnn_features = nn.Sequential(*list(cnn.children())[:-1])
+        else:
+            raise NotImplementedError(f"{pretrained_cnn!r} not supported")
+
+        if cnn_trainable_layers == 0:
+            target_params = self.cnn_features.parameters()
+            for param in target_params:
+                param.requires_grad = False
+        else:
+            if cnn_trainable_layers < 0:  # handle -1
+                cnn_trainable_layers = len(list(self.cnn_features.children()))
+
+            # Unfreeze the last `cnn_trainable_layers` blocks
+            target_params = list(self.cnn_features.children())[-cnn_trainable_layers:]
+            for layer in target_params:
+                for param in layer.parameters():
+                    param.requires_grad = True
+
+        lstm_output_dim = lstm_hidden_dim * 2 if lstm_bidirectional else lstm_hidden_dim
+
+        self.lstm = nn.LSTM(
+            input_size=self.cnn_output_dim,
+            hidden_size=lstm_hidden_dim,
+            num_layers=lstm_layers,
+            batch_first=True,  # expects (batch, seq, feature)
+            bidirectional=lstm_bidirectional,
+        )
+
+        self.classifier = nn.Linear(lstm_output_dim, 1)
+
+    def forward(self, img_batch: torch.Tensor) -> torch.Tensor:
+        if self.reverse_chronological_order:
+            # start with most recent image
+            img_batch = torch.flip(img_batch, dims=[1])
+
+        batch_size, seq_len, C, H, W = img_batch.shape
+
+        # reshape to (batch_size * seq_len, C, H, W) to process all images in the batch
+        cnn_in = img_batch.view(batch_size * seq_len, C, H, W)
+        cnn_out_features = self.cnn_features(cnn_in)
+        cnn_out_flat = torch.flatten(cnn_out_features, 1)
+
+        lstm_in = cnn_out_flat.view(batch_size, seq_len, self.cnn_output_dim)
+
+        # TODO: pack_padded_sequence for better performance with variable-length sequences
+
+        # lstm_out: (batch_size, seq_len, lstm_hidden_dim)
+        lstm_out, _ = self.lstm(lstm_in)
+
+        logits = self.classifier(lstm_out)  # (batch_size, seq_len, num_classes)
+
+        if self.reverse_chronological_order:
+            logits = torch.flip(logits, dims=[1])
+
+        return logits
+
+    @classmethod
+    def from_saved(cls, save_path: PathLike[str]) -> Self:
+        model = cls()
+        state_dict = torch.load(
+            save_path,
+            map_location=torch.device("gpu" if torch.cuda.is_available() else "cpu"),
+        )
+        model.load_state_dict(state_dict)
+        return model
