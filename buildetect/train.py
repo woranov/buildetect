@@ -13,7 +13,12 @@ from sklearn.metrics import (
 )
 from torch.utils.data import DataLoader, random_split
 
-from buildetect.data import DEFAULT_DATASET_DIR, ImageSequenceDataset, make_dataloader
+from buildetect.data import (
+    DEFAULT_DATASET_DIR,
+    ImageDataset,
+    ImageSequenceDataset,
+    make_dataloader,
+)
 from buildetect.model import ImageSequenceClassifier
 
 # TODO: use pytorch-lightning
@@ -140,14 +145,25 @@ def validate_epoch(
 
 
 def main(args):
-    device = torch.device(
-        "cuda" if torch.cuda.is_available() and args.use_cuda else "cpu"
-    )
+    device = None
+    if args.use_cuda:
+        try:
+            import torch_directml  # pyright: ignore[reportMissingImports]
+            
+            device = torch_directml.device()
+        except ImportError:
+            device = torch.device("cuda") if torch.cuda.is_available() else None
+
+    if device is None:
+        device = torch.device("cpu")
+
     print(f"Using device: {device}")
 
-    img_seq_dataset = ImageSequenceDataset()
+    img_seq_dataset = ImageSequenceDataset.from_image_dataset(
+        ImageDataset(dataset_dir=args.dataset_dir)
+    )
     # dataset = Subset(img_seq_dataset, range(100))
-    dataset = ImageSequenceDataset()
+    dataset = img_seq_dataset
 
     train_dataset, val_dataset, test_dataset = random_split(
         dataset, [0.8, 0.1, 0.1], generator=torch.Generator().manual_seed(42)
@@ -157,21 +173,18 @@ def main(args):
         train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
-        num_workers=args.num_workers,
     )
 
     val_loader = make_dataloader(
         val_dataset,
         batch_size=args.batch_size,
         shuffle=False,
-        num_workers=args.num_workers,
     )
 
     test_loader = make_dataloader(
         test_dataset,
         batch_size=args.batch_size,
         shuffle=False,
-        num_workers=args.num_workers,
     )
 
     model = ImageSequenceClassifier(
