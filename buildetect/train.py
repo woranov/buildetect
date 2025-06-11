@@ -1,0 +1,303 @@
+import argparse
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from sklearn.metrics import (
+    balanced_accuracy_score,
+    f1_score,
+    matthews_corrcoef,
+    precision_score,
+    recall_score,
+)
+from torch.utils.data import DataLoader, Subset, random_split
+
+from buildetect.data import DEFAULT_DATASET_DIR, ImageSequenceDataset, make_dataloader
+from buildetect.model import ImageSequenceClassifier
+
+# TODO: use pytorch-lightning
+
+
+def train_epoch(
+    model: ImageSequenceClassifier,
+    dataloader: DataLoader,
+    criterion: nn.Module,
+    optimizer: optim.Optimizer,
+    device: torch.device,
+    epoch: int,
+    num_epochs: int,
+) -> float:
+    model.train()
+    total_loss = 0
+    processed_batches = 0
+
+    for i, batch in enumerate(dataloader):
+        images = batch["image"].to(device)  # (batch_size, max_seq_len, C, H, W)
+        is_constructed_labels = batch["is_constructed"].to(
+            device
+        )  # (batch_size, max_seq_len)
+        lengths = batch[
+            "lengths"
+        ].cpu()  # (batch_size), must be on CPU for pack_padded_sequence
+
+        targets = is_constructed_labels.float()  # (batch_size, max_seq_len)
+
+        optimizer.zero_grad()
+
+        outputs = model(images)  # (batch_size, max_seq_len, 1)
+        outputs = outputs.squeeze(-1)  # (batch_size, max_seq_len)
+
+        # ignore paddings
+        mask = (torch.arange(images.size(1))[None, :].to(device)) < (
+            lengths[:, None].to(device)
+        )
+
+        masked_outputs = outputs[mask]
+        masked_targets = targets[mask]
+
+        loss = criterion(masked_outputs, masked_targets)
+        loss.backward()
+        optimizer.step()
+        total_loss += loss.item()
+        processed_batches += 1
+
+        if (i + 1) % 20 == 0:
+            print(
+                f"Epoch [{epoch + 1}/{num_epochs}], Batch [{i + 1}/{len(dataloader)}], Loss: {loss.item():.4f}"
+            )
+
+    avg_loss = total_loss / processed_batches if processed_batches > 0 else 0
+    print(f"Epoch [{epoch + 1}/{num_epochs}] Training Loss: {avg_loss:.4f}")
+    return avg_loss
+
+
+def validate_epoch(
+    model: ImageSequenceClassifier,
+    dataloader: DataLoader,
+    criterion: nn.Module,
+    device: torch.device,
+) -> tuple[float, float]:
+    model.eval()
+    total_loss = 0
+    total_correct_images = 0
+    total_images = 0
+    all_targets = []
+    all_outputs = []
+    processed_batches = 0
+
+    with torch.no_grad():
+        for batch in dataloader:
+            images = batch["image"].to(device)
+            is_constructed_labels = batch["is_constructed"].to(device)
+            lengths = batch["lengths"].cpu()
+            targets = is_constructed_labels.float()
+
+            outputs = model(images).squeeze(-1)
+
+            # ignore paddings
+            mask = torch.arange(images.size(1))[None, :].to(device) < lengths[
+                :, None
+            ].to(device)
+            masked_outputs = outputs[mask]
+            masked_targets = targets[mask]
+
+            loss = criterion(masked_outputs, masked_targets)
+            total_loss += loss.item()
+
+            preds = (torch.sigmoid(masked_outputs) > 0.5).float()
+            all_targets.extend(masked_targets.cpu().numpy())
+            all_outputs.extend(preds.cpu().numpy())
+
+            total_correct_images += (preds == masked_targets).sum().item()
+            total_images += masked_targets.numel()
+            processed_batches += 1
+
+    avg_loss = total_loss / processed_batches if processed_batches > 0 else 0
+    accuracy = total_correct_images / total_images if total_images > 0 else 0
+
+    balanced_accuracy = balanced_accuracy_score(all_targets, all_outputs)
+    mcc = matthews_corrcoef(all_targets, all_outputs)
+    precision = precision_score(all_targets, all_outputs)
+    recall = recall_score(all_targets, all_outputs)
+    f1 = f1_score(all_targets, all_outputs)
+
+    assert isinstance(f1, float)
+
+    print(
+        "\n".join(
+            [
+                f"valid. loss: {avg_loss:.4f}",
+                f"accuracy: {accuracy:.4f}, balanced accuracy: {balanced_accuracy:.4f}",
+                f"mcc: {mcc:.4f}",
+                f"precision: {precision:.4f}",
+                f"recall: {recall:.4f}",
+                f"f1: {f1:.4f}",
+            ]
+        )
+    )
+    return avg_loss, f1
+
+
+def main(args):
+    device = torch.device(
+        "cuda" if torch.cuda.is_available() and args.use_cuda else "cpu"
+    )
+    print(f"Using device: {device}")
+
+    img_seq_dataset = ImageSequenceDataset()
+    dataset = Subset(img_seq_dataset, range(100))
+    # dataset = ImageSequenceDataset()
+
+    train_dataset, val_dataset, test_dataset = random_split(
+        dataset, [0.8, 0.1, 0.1], generator=torch.Generator().manual_seed(42)
+    )
+
+    train_loader = make_dataloader(
+        train_dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+    )
+
+    val_loader = make_dataloader(
+        val_dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+    )
+
+    test_loader = make_dataloader(
+        test_dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+    )
+
+    model = ImageSequenceClassifier(
+        lstm_hidden_dim=args.lstm_hidden_dim,
+        lstm_layers=args.lstm_layers,
+        pretrained_cnn=args.pretrained_cnn,
+        cnn_trainable_layers=args.cnn_trainable_layers,
+    ).to(device)
+
+    pos_label_ratio = (
+        img_seq_dataset.metadata.iloc[list(train_dataset.indices)]
+        .groupby("building_id")["is_constructed"]
+        .mean()
+        .mean()
+    )
+    print(f"Positive label ratio: {pos_label_ratio:.4f}")
+    criterion = nn.BCEWithLogitsLoss(
+        pos_weight=torch.Tensor([pos_label_ratio]).to(device)
+    )
+    optimizer = optim.Adam(model.parameters(), lr=args.lr)
+
+    best_val_f1 = 0.0
+
+    for epoch in range(args.epochs):
+        print(f"--- Epoch {epoch + 1}/{args.epochs} ---")
+        train_epoch(
+            model, train_loader, criterion, optimizer, device, epoch, args.epochs
+        )
+        _, val_f1 = validate_epoch(model, val_loader, criterion, device)
+
+        if val_f1 > best_val_f1:
+            best_val_f1 = val_f1
+            model_save_path = (
+                Path(args.save_dir) / f"{args.experiment_name}_best_model.pth"
+            )
+            model_save_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(model.state_dict(), model_save_path)
+            print(
+                f"Saved best model to {model_save_path} with validation F1 score: {val_f1:.4f}"
+            )
+
+    print("Training finished.")
+    print(f"Best validation F1 score: {best_val_f1:.4f}")
+
+    print("Evaluating on test set...")
+    validate_epoch(model, test_loader, criterion, device)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(formatter_class=argparse.HelpFormatter)
+    parser.add_argument(
+        "--dataset_dir",
+        type=str,
+        default=None,
+        help=f"dataset directory (default: {DEFAULT_DATASET_DIR.relative_to(Path.cwd())})",
+    )
+    parser.add_argument(
+        "--batch_size",
+        type=int,
+        default=4,
+        help="batch size for training (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=10,
+        help="number of training epochs (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=0.001,
+        help="learning rate (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--force-cpu",
+        action="store_false",
+        dest="use_cuda",
+        default=True,
+        help="use CPU only (default: use CUDA if available)",
+    )
+
+    parser.add_argument(
+        "--lstm_hidden_dim",
+        type=int,
+        default=256,
+        help="LSTM hidden dimensions (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--lstm_layers",
+        type=int,
+        default=1,
+        help="number of LSTM layers (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--pretrained_cnn",
+        type=str,
+        default="resnet18",
+        choices=["resnet18", "resnet50"],
+        help="CNN backbone (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--cnn_trainable_layers",
+        type=int,
+        default=0,
+        help="CNN layers to unfreeze (-1 for all, default: %(default)s)",
+    )
+
+    parser.add_argument(
+        "--save_dir",
+        type=str,
+        default="./saved_models",
+        help="directory to save trained models (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--experiment_name",
+        type=str,
+        default="cnn_lstm",
+        help="name for this experiment run (default: %(default)s)",
+    )
+
+    args = parser.parse_args()
+
+    if args.dataset_dir is None:
+        args.dataset_dir = DEFAULT_DATASET_DIR
+    else:
+        args.dataset_dir = Path(args.dataset_dir)
+
+    main(args)
