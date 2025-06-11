@@ -1,3 +1,4 @@
+import os
 from collections.abc import Callable
 from functools import cache, cached_property
 from pathlib import Path
@@ -6,7 +7,8 @@ from typing import TypedDict
 import pandas as pd
 import torch
 from PIL import Image
-from torch.utils.data import Dataset
+from torch.nn.utils.rnn import pad_sequence
+from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms as T
 
 from buildetect import BASE_DIR
@@ -14,13 +16,32 @@ from buildetect import BASE_DIR
 type Transform = Callable[[Image.Image], torch.Tensor]
 
 DEFAULT_DATASET_DIR = BASE_DIR / Path("dataset")
-IMGNET_TRANSFORM: Transform = T.Compose(
+RESNET_TRANSFORM: Transform = T.Compose(
     [
         T.Resize((224, 224)),
         T.ToTensor(),
         T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
     ]
 )
+
+
+class ImageData(TypedDict):
+    image: torch.Tensor
+    building_id: str
+    date: str
+    is_constructed: bool
+    buffer_size: int
+    filename: str
+
+
+class ImageSequenceBatch(TypedDict):
+    image: torch.Tensor
+    building_id: list[str]
+    date: list[list[str]]
+    is_constructed: torch.Tensor
+    buffer_size: list[int]
+    filename: list[list[str]]
+    lengths: torch.Tensor
 
 
 def parse_date(filename: str) -> str:
@@ -34,7 +55,9 @@ def parse_date(filename: str) -> str:
 
 
 @cache
-def get_image_paths(images_dir: Path = DEFAULT_DATASET_DIR / "images", buffer_size: int = 0) -> list[Path]:
+def get_image_paths(
+    images_dir: Path = DEFAULT_DATASET_DIR / "images", buffer_size: int = 0
+) -> list[Path]:
     buffer_dir = images_dir / str(buffer_size)
     return sorted(buffer_dir.glob("**/*.png"))
 
@@ -44,6 +67,8 @@ def get_image_metadata(
     building_data_path: Path = DEFAULT_DATASET_DIR / "dataset.csv",
     images_dir: Path = DEFAULT_DATASET_DIR / "images",
 ) -> pd.DataFrame:
+    print("loading image metadata...")
+
     building_df = pd.read_csv(building_data_path).rename(
         columns={
             "site_id": "building_id",
@@ -68,29 +93,32 @@ def get_image_metadata(
     imgs_df = (
         pd.DataFrame(imgs_data)
         .sort_values(by=["building_id", "date"])
+        # there's a few duplicates in the dataset
+        # e.g. site_a_2022-02-23.png and site_a_23.02.2022.png
+        .drop_duplicates(subset=["building_id", "date"])
         .reset_index(drop=True)
     )
 
     building_years: pd.Series[str] = building_df.set_index("building_id")[
         "construction_year"
     ]
-    building_years_as_dates = building_years.map(lambda x: f"{x}-00-00")
+
+    # XXX: how do we handle construction year matching image date's year?
+    #   for now, use mid-year (july 2nd) as construction date
+    building_years_as_dates = building_years.map(lambda x: f"{x}-07-02")
     imgs_df = imgs_df.assign(
         construction_year=imgs_df["building_id"].map(building_years),
-        is_construced=imgs_df["date"]
-        >= imgs_df["building_id"].map(building_years_as_dates),
+        is_constructed=(
+            imgs_df["date"] >= imgs_df["building_id"].map(building_years_as_dates)
+        ),
     ).set_index(["building_id", "date"])
 
+    if not imgs_df.index.is_unique:
+        raise ValueError(
+            f"image metadata index not unique: {imgs_df.index.value_counts()[:3]}"
+        )
+
     return imgs_df
-
-
-class ImageData(TypedDict):
-    image: torch.Tensor
-    building_id: str
-    date: str
-    is_construced: bool
-    buffer_size: int
-    filename: str
 
 
 class ImageDataset(Dataset[ImageData]):
@@ -109,7 +137,7 @@ class ImageDataset(Dataset[ImageData]):
         │   |   │   ├── BUILDINGID-date1.png
         │   |   │   ├── BUILDINGID-date2.png
         │   |   │   └── ...
-        |   └── 4/
+        │   └── 4/
         │       └── ...
         └── dataset.csv
     """
@@ -117,18 +145,20 @@ class ImageDataset(Dataset[ImageData]):
     def __init__(
         self,
         dataset_dir: Path = DEFAULT_DATASET_DIR,
-        buffer_size: int = 0,
-        transform: Transform = IMGNET_TRANSFORM,
+        buffer_size: int = 4,
+        transform: Transform = RESNET_TRANSFORM,
+        metadata: pd.DataFrame | None = None,
     ):
         self.dataset_dir = dataset_dir
         self.buffer_size = buffer_size
         self.transform = transform
-        self.metadata = get_image_metadata(
-            self.dataset_dir / "dataset.csv",
-            self.images_dir,
-        )
-        self._image_paths = get_image_paths(
-            self.images_dir, buffer_size=buffer_size
+        self.metadata = (
+            metadata
+            if metadata is not None
+            else get_image_metadata(
+                self.dataset_dir / "dataset.csv",
+                self.images_dir,
+            )
         )
 
     @property
@@ -139,11 +169,23 @@ class ImageDataset(Dataset[ImageData]):
     def buffer_dir(self):
         return self.images_dir / str(self.buffer_size)
 
+    @cached_property
+    def image_paths(self) -> list[Path]:
+        paths = (
+            str(self.buffer_dir)
+            + os.path.sep
+            + self.metadata.index.get_level_values("building_id").astype(str)
+            + os.path.sep
+            + self.metadata["filename"]
+        )
+
+        return paths.map(Path).tolist()
+
     def __len__(self):
-        return len(self._image_paths)
+        return len(self.image_paths)
 
     def __getitem__(self, idx: int) -> ImageData:
-        img_path = self._image_paths[idx]
+        img_path = self.image_paths[idx]
         img = Image.open(img_path).convert("RGB")
         img = self.transform(img)
 
@@ -151,13 +193,130 @@ class ImageDataset(Dataset[ImageData]):
         date = parse_date(img_path.name)
         filename = img_path.name
 
-        metadata_row = self.metadata.loc[(building_id, date), :].iloc[0]
+        metadata_row = self.metadata.loc[(building_id, date), :]
+        assert isinstance(metadata_row, pd.Series)
 
         return {
             "image": img,
             "building_id": building_id,
-            "date": date,
-            "is_construced": metadata_row["is_construced"],
+            "date": str(date),
+            "is_constructed": metadata_row["is_constructed"],
             "buffer_size": self.buffer_size,
             "filename": filename,
         }
+
+
+class ImageSequenceDataset(Dataset[list[ImageData]]):
+    image_dataset: Dataset[ImageData]
+    metadata: pd.DataFrame
+
+    def __init__(
+        self,
+        image_dataset: Dataset[ImageData] | None = None,
+        metadata: pd.DataFrame | None = None,
+    ):
+        if image_dataset is None:
+            image_dataset = ImageDataset()
+            metadata = image_dataset.metadata
+
+        if metadata is None:
+            raise ValueError("missing metadata")
+
+        self.image_dataset = image_dataset
+        self.metadata = metadata
+
+        self._building_ids = (
+            self.metadata.index.get_level_values("building_id").unique().tolist()
+        )
+
+    @classmethod
+    def from_image_dataset(cls, dataset: ImageDataset):
+        return cls(image_dataset=dataset, metadata=dataset.metadata)
+
+    def __len__(self) -> int:
+        return len(self._building_ids)
+
+    def __getitem__(self, idx: int) -> list[ImageData]:
+        building_id = self._building_ids[idx]
+        building_data = self.metadata.xs(building_id, level="building_id")
+
+        series_data = []
+        for date_idx, _ in building_data.iterrows():
+            dataset_idx = self.metadata.index.get_loc((building_id, date_idx))
+            image_data = self.image_dataset[dataset_idx]
+            series_data.append(image_data)
+
+        return series_data
+
+def make_dataloader[T](
+    dataset: Dataset[T],
+    batch_size: int = 1,
+    shuffle: bool = True,
+    num_workers: int = 0,
+    pin_memory: bool | None = None,
+) -> DataLoader[T]:
+    pin_memory = pin_memory if pin_memory is not None else torch.cuda.is_available()
+
+    return DataLoader(
+        dataset=dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        collate_fn=collate_building_series,
+    )
+
+
+def collate_building_series(batch: list[list[ImageData]]) -> ImageSequenceBatch:
+    images_batch = []
+    building_ids_batch = []
+    dates_batch = []
+    is_constructed_batch = []
+    buffer_sizes_batch = []
+    filenames_batch = []
+    lengths_batch = []
+
+    for series_data in batch:
+        building_ids_batch.append(series_data[0]["building_id"])
+        buffer_sizes_batch.append(series_data[0]["buffer_size"])
+        lengths_batch.append(len(series_data))
+
+        current_series_images = []
+        current_series_dates = []
+        current_series_is_constructed = []
+        current_series_filenames = []
+
+        for item in series_data:
+            current_series_images.append(item["image"])
+            current_series_dates.append(item["date"])
+            current_series_is_constructed.append(item["is_constructed"])
+            current_series_filenames.append(item["filename"])
+
+        images_batch.append(torch.stack(current_series_images))
+        dates_batch.append(current_series_dates)
+        is_constructed_batch.append(
+            torch.tensor(current_series_is_constructed, dtype=torch.bool)
+        )
+        filenames_batch.append(current_series_filenames)
+
+    padded_images = pad_sequence(
+        images_batch,
+        batch_first=True,
+        padding_value=0.0,
+    )
+
+    padded_is_constructed = pad_sequence(
+        is_constructed_batch,
+        batch_first=True,
+        padding_value=False,
+    )
+
+    return {
+        "image": padded_images,  # (batch_size, max_series_len, C, H, W)
+        "building_id": building_ids_batch,
+        "date": dates_batch,
+        "is_constructed": padded_is_constructed,  # (batch_size, max_series_len)
+        "buffer_size": buffer_sizes_batch,
+        "filename": filenames_batch,
+        "lengths": torch.tensor(lengths_batch, dtype=torch.long),  # (batch_size)
+    }
