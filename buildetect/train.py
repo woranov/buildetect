@@ -1,6 +1,7 @@
 import argparse
 from pathlib import Path
 
+import pandas as pd
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -11,10 +12,11 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
 )
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader, Subset, random_split
 
 from buildetect.data import (
     DEFAULT_DATASET_DIR,
+    ImageData,
     ImageDataset,
     ImageSequenceDataset,
     make_dataloader,
@@ -144,12 +146,29 @@ def validate_epoch(
     return avg_loss, f1
 
 
+def get_loss_pos_weight(metadata: pd.DataFrame, train_dataset: Subset[list[ImageData]]):
+    train_metadata = metadata.iloc[list(train_dataset.indices)]
+
+    def calc_neg_to_pos(series):
+        n_neg = (series == 0).sum()
+        n_pos = (series == 1).sum()
+        return n_neg / max(n_pos, 1)
+
+    building_ratios = train_metadata.groupby(level="building_id")[
+        "is_constructed"
+    ].apply(calc_neg_to_pos)
+    avg_ratio = building_ratios.mean()
+
+    print(f"bce-loss positive label weight: {avg_ratio:.4f}")
+    return torch.tensor(avg_ratio)
+
+
 def main(args):
     device = None
     if args.use_cuda:
         try:
             import torch_directml  # pyright: ignore[reportMissingImports]
-            
+
             device = torch_directml.device()
         except ImportError:
             device = torch.device("cuda") if torch.cuda.is_available() else None
@@ -194,15 +213,10 @@ def main(args):
         cnn_trainable_layers=args.cnn_trainable_layers,
     ).to(device)
 
-    pos_label_ratio = (
-        img_seq_dataset.metadata.iloc[list(train_dataset.indices)]
-        .groupby("building_id")["is_constructed"]
-        .mean()
-        .mean()
-    )
-    print(f"Positive label ratio: {pos_label_ratio:.4f}")
     criterion = nn.BCEWithLogitsLoss(
-        pos_weight=torch.Tensor([pos_label_ratio]).to(device)
+        pos_weight=get_loss_pos_weight(
+            img_seq_dataset.metadata, train_dataset=train_dataset
+        ).to(device)
     )
     optimizer = optim.Adam(model.parameters(), lr=args.lr)
 
@@ -244,7 +258,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--batch_size",
         type=int,
-        default=4,
+        default=16,
         help="batch size for training (default: %(default)s)",
     )
     parser.add_argument(
@@ -256,7 +270,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--lr",
         type=float,
-        default=0.001,
+        default=1e-4,
         help="learning rate (default: %(default)s)",
     )
     parser.add_argument(
@@ -289,7 +303,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--cnn_trainable_layers",
         type=int,
-        default=0,
+        default=2,
         help="CNN layers to unfreeze (-1 for all, default: %(default)s)",
     )
 
