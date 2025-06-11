@@ -11,7 +11,7 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
 )
-from torch.utils.data import DataLoader, Subset, random_split
+from torch.utils.data import DataLoader, random_split
 
 from buildetect.data import DEFAULT_DATASET_DIR, ImageSequenceDataset, make_dataloader
 from buildetect.model import ImageSequenceClassifier
@@ -146,8 +146,8 @@ def main(args):
     print(f"Using device: {device}")
 
     img_seq_dataset = ImageSequenceDataset()
-    dataset = Subset(img_seq_dataset, range(100))
-    # dataset = ImageSequenceDataset()
+    # dataset = Subset(img_seq_dataset, range(100))
+    dataset = ImageSequenceDataset()
 
     train_dataset, val_dataset, test_dataset = random_split(
         dataset, [0.8, 0.1, 0.1], generator=torch.Generator().manual_seed(42)
