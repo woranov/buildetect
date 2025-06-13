@@ -1,6 +1,6 @@
 import os
 from collections.abc import Callable
-from functools import cache
+from functools import cache, cached_property
 from pathlib import Path
 from typing import Literal, TypeAlias, TypedDict, TypeVar
 
@@ -225,15 +225,15 @@ class ImageDataset(Dataset[ImageData]):
             ),
         )
 
-    @property
+    @cached_property
     def images_dir(self):
         return self.dataset_dir / "images"
 
-    @property
+    @cached_property
     def buffer_dir(self):
         return self.images_dir / str(self.buffer_size)
 
-    @property
+    @cached_property
     def image_paths(self) -> list[Path]:
         paths = (
             str(self.buffer_dir)
