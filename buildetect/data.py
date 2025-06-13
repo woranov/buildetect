@@ -2,7 +2,7 @@ import os
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal, TypeAlias, TypedDict, TypeVar
 
 import pandas as pd
 import torch
@@ -13,7 +13,9 @@ from torchvision import transforms as T
 
 from buildetect import BASE_DIR
 
-type Transform = Callable[[Image.Image], torch.Tensor]
+DataT = TypeVar("DataT")
+
+Transform: TypeAlias = Callable[[Image.Image], torch.Tensor]
 
 DEFAULT_DATASET_DIR = BASE_DIR / Path("dataset")
 RESNET_TRANSFORM: Transform = T.Compose(
@@ -136,7 +138,7 @@ def get_or_create_image_metadata(
     dataset_dir: Path = DEFAULT_DATASET_DIR,
     path: Path | None = None,
 ) -> pd.DataFrame:
-    path = (path or dataset_dir / "image_metadata.parquet")
+    path = path or dataset_dir / "image_metadata.parquet"
 
     if path.exists():
         print(f"loading image metadata from {path}")
@@ -310,13 +312,14 @@ class ImageSequenceDataset(Dataset[list[ImageData]]):
 
         return series_data
 
-def make_dataloader[T](
-    dataset: Dataset[T],
+
+def make_dataloader(
+    dataset: Dataset[DataT],
     batch_size: int = 1,
     shuffle: bool = True,
     num_workers: int = 0,
     pin_memory: bool | None = None,
-) -> DataLoader[T]:
+) -> DataLoader[DataT]:
     pin_memory = pin_memory if pin_memory is not None else torch.cuda.is_available()
 
     return DataLoader(
