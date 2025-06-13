@@ -335,4 +335,7 @@ if __name__ == "__main__":
     else:
         args.dataset_dir = Path(args.dataset_dir)
 
+    if args.metadata_file is not None:
+        args.metadata_file = Path(args.metadata_file)
+
     main(args)
