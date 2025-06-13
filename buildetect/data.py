@@ -1,8 +1,8 @@
 import os
 from collections.abc import Callable
-from functools import cache, cached_property
+from functools import cache
 from pathlib import Path
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 import pandas as pd
 import torch
@@ -62,12 +62,11 @@ def get_image_paths(
     return sorted(buffer_dir.glob("**/*.png"))
 
 
-@cache
-def get_image_metadata(
+def _get_image_metadata(
     building_data_path: Path = DEFAULT_DATASET_DIR / "dataset.csv",
     images_dir: Path = DEFAULT_DATASET_DIR / "images",
 ) -> pd.DataFrame:
-    print("loading image metadata...")
+    # TODO: include polygon data
 
     building_df = pd.read_csv(building_data_path).rename(
         columns={
@@ -121,6 +120,55 @@ def get_image_metadata(
     return imgs_df
 
 
+def load_image_metadata(
+    path: Path = DEFAULT_DATASET_DIR / "image_metadata.parquet",
+) -> pd.DataFrame:
+    suff = path.suffix.lower()
+    if suff == ".csv":
+        return pd.read_csv(path, index_col=["building_id", "date"])
+    elif suff == ".parquet":
+        return pd.read_parquet(path)
+    else:
+        raise ValueError(f"Unsupported format: {suff}. Use .csv or .parquet.")
+
+
+def get_or_create_image_metadata(
+    dataset_dir: Path = DEFAULT_DATASET_DIR,
+    path: Path | None = None,
+) -> pd.DataFrame:
+    path = (path or dataset_dir / "image_metadata.parquet")
+
+    if path.exists():
+        print(f"loading image metadata from {path}")
+        return load_image_metadata(path)
+    else:
+        print("creating metadata")
+        metadata = _get_image_metadata(
+            building_data_path=dataset_dir / "dataset.csv",
+            images_dir=dataset_dir / "images",
+        )
+        save_image_metadata(metadata, path)
+        print(f"saved image metadata to {path}")
+
+        return metadata
+
+
+def save_image_metadata(
+    df: pd.DataFrame,
+    path: Path = DEFAULT_DATASET_DIR / "image_metadata.parquet",
+    format: Literal["csv", "parquet"] = "parquet",
+):
+    path = path.with_suffix(f".{format}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    if format == "csv":
+        df.to_csv(path)
+    elif format == "parquet":
+        df.to_parquet(path)
+    else:
+        raise ValueError(format)
+
+
 class ImageDataset(Dataset[ImageData]):
     """
     Assumes structure:
@@ -155,21 +203,35 @@ class ImageDataset(Dataset[ImageData]):
         self.metadata = (
             metadata
             if metadata is not None
-            else get_image_metadata(
-                self.dataset_dir / "dataset.csv",
-                self.images_dir,
-            )
+            else get_or_create_image_metadata(dataset_dir=self.dataset_dir)
+        )
+
+    @classmethod
+    def load(
+        cls,
+        dataset_dir: Path = DEFAULT_DATASET_DIR,
+        metadata_path: Path | None = None,
+        buffer_size: int = 4,
+        transform: Transform = RESNET_TRANSFORM,
+    ):
+        return cls(
+            dataset_dir=dataset_dir,
+            buffer_size=buffer_size,
+            transform=transform,
+            metadata=get_or_create_image_metadata(
+                dataset_dir=dataset_dir, path=metadata_path
+            ),
         )
 
     @property
     def images_dir(self):
         return self.dataset_dir / "images"
 
-    @cached_property
+    @property
     def buffer_dir(self):
         return self.images_dir / str(self.buffer_size)
 
-    @cached_property
+    @property
     def image_paths(self) -> list[Path]:
         paths = (
             str(self.buffer_dir)

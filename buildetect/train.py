@@ -179,7 +179,9 @@ def main(args):
     print(f"Using device: {device}")
 
     img_seq_dataset = ImageSequenceDataset.from_image_dataset(
-        ImageDataset(dataset_dir=args.dataset_dir)
+        ImageDataset.load(
+            dataset_dir=args.dataset_dir, metadata_path=args.metadata_file
+        ),
     )
     # dataset = Subset(img_seq_dataset, range(100))
     dataset = img_seq_dataset
@@ -250,13 +252,19 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(formatter_class=argparse.HelpFormatter)
     parser.add_argument(
-        "--dataset_dir",
+        "--dataset-dir",
         type=str,
         default=None,
         help=f"dataset directory (default: {DEFAULT_DATASET_DIR.relative_to(Path.cwd())})",
     )
     parser.add_argument(
-        "--batch_size",
+        "--metadata-file",
+        type=str,
+        default=None,
+        help="path to metadata parquet file (default: <dataset-dir>/image_metadata.parquet)",
+    )
+    parser.add_argument(
+        "--batch-size",
         type=int,
         default=16,
         help="batch size for training (default: %(default)s)",
@@ -282,39 +290,39 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
-        "--lstm_hidden_dim",
+        "--lstm-hidden-dim",
         type=int,
         default=256,
         help="LSTM hidden dimensions (default: %(default)s)",
     )
     parser.add_argument(
-        "--lstm_layers",
+        "--lstm-layers",
         type=int,
         default=1,
         help="number of LSTM layers (default: %(default)s)",
     )
     parser.add_argument(
-        "--pretrained_cnn",
+        "--pretrained-cnn",
         type=str,
         default="resnet18",
         choices=["resnet18", "resnet50"],
         help="CNN backbone (default: %(default)s)",
     )
     parser.add_argument(
-        "--cnn_trainable_layers",
+        "--cnn-trainable-layers",
         type=int,
         default=2,
         help="CNN layers to unfreeze (-1 for all, default: %(default)s)",
     )
 
     parser.add_argument(
-        "--save_dir",
+        "--save-dir",
         type=str,
         default="./saved_models",
         help="directory to save trained models (default: %(default)s)",
     )
     parser.add_argument(
-        "--experiment_name",
+        "--experiment-name",
         type=str,
         default="cnn_lstm",
         help="name for this experiment run (default: %(default)s)",
