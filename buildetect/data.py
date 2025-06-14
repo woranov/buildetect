@@ -1,8 +1,10 @@
+import gc
 import os
 from collections.abc import Callable
-from functools import cache, cached_property
+from functools import cache, cached_property, lru_cache
 from pathlib import Path
 from typing import Literal, TypeAlias, TypedDict, TypeVar
+from zipfile import ZipFile
 
 import pandas as pd
 import torch
@@ -198,6 +200,7 @@ class ImageDataset(Dataset[ImageData]):
         buffer_size: int = 4,
         transform: Transform = RESNET_TRANSFORM,
         metadata: pd.DataFrame | None = None,
+        load_imgs_via_zip: bool = False,
     ):
         self.dataset_dir = dataset_dir
         self.buffer_size = buffer_size
@@ -207,6 +210,7 @@ class ImageDataset(Dataset[ImageData]):
             if metadata is not None
             else get_or_create_image_metadata(dataset_dir=self.dataset_dir)
         )
+        self.load_imgs_via_zip = load_imgs_via_zip
 
     @classmethod
     def load(
@@ -215,6 +219,7 @@ class ImageDataset(Dataset[ImageData]):
         metadata_path: Path | None = None,
         buffer_size: int = 4,
         transform: Transform = RESNET_TRANSFORM,
+        load_imgs_via_zip: bool = False,
     ):
         return cls(
             dataset_dir=dataset_dir,
@@ -223,6 +228,7 @@ class ImageDataset(Dataset[ImageData]):
             metadata=get_or_create_image_metadata(
                 dataset_dir=dataset_dir, path=metadata_path
             ),
+            load_imgs_via_zip=load_imgs_via_zip,
         )
 
     @cached_property
@@ -245,17 +251,36 @@ class ImageDataset(Dataset[ImageData]):
 
         return paths.map(Path).tolist()
 
+    @lru_cache(maxsize=16)
+    def get_building_img_zip(self, building_id: str) -> ZipFile:
+        zip_path = self.buffer_dir / f"{building_id}.zip"
+
+        return ZipFile(zip_path, "r")
+
+    def get_image(self, idx: int) -> Image.Image:
+        if not self.load_imgs_via_zip:
+            img_path = self.image_paths[idx]
+            img = Image.open(img_path).convert("RGB")
+            return img
+        else:
+            entry = self.metadata.iloc[idx]
+            assert entry.name and isinstance(entry.name, tuple)
+            building_id, _ = entry.name
+            zf = self.get_building_img_zip(building_id)
+            with zf.open(entry["filename"]) as img_file:
+                return Image.open(img_file).convert("RGB")
+
     def __len__(self):
-        return len(self.image_paths)
+        return len(self.metadata)
 
     def __getitem__(self, idx: int) -> ImageData:
-        img_path = self.image_paths[idx]
-        img = Image.open(img_path).convert("RGB")
+        entry = self.metadata.iloc[idx]
+        img = self.get_image(idx)
         img = self.transform(img)
 
-        building_id = img_path.parent.name
-        date = parse_date(img_path.name)
-        filename = img_path.name
+        assert entry.name and isinstance(entry.name, tuple)
+        building_id, date = entry.name
+        filename = entry["filename"]
 
         metadata_row = self.metadata.loc[(building_id, date), :]
         assert isinstance(metadata_row, pd.Series)
@@ -268,6 +293,14 @@ class ImageDataset(Dataset[ImageData]):
             "buffer_size": self.buffer_size,
             "filename": filename,
         }
+
+    def __del__(self):
+        self.close()
+
+    def close(self):
+        if self.load_imgs_via_zip:
+            self.get_building_img_zip.cache_clear()
+            gc.collect()
 
 
 class ImageSequenceDataset(Dataset[list[ImageData]]):
@@ -311,6 +344,13 @@ class ImageSequenceDataset(Dataset[list[ImageData]]):
             series_data.append(image_data)
 
         return series_data
+
+    def __del__(self):
+        self.close()
+
+    def close(self):
+        if isinstance(self.image_dataset, ImageDataset):
+            self.image_dataset.close()
 
 
 def make_dataloader(

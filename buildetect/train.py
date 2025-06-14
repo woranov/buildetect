@@ -180,7 +180,9 @@ def main(args):
 
     img_seq_dataset = ImageSequenceDataset.from_image_dataset(
         ImageDataset.load(
-            dataset_dir=args.dataset_dir, metadata_path=args.metadata_file
+            dataset_dir=args.dataset_dir,
+            metadata_path=args.metadata_file,
+            load_imgs_via_zip=args.load_via_zips,
         ),
     )
     # dataset = Subset(img_seq_dataset, range(100))
@@ -262,6 +264,14 @@ if __name__ == "__main__":
         type=str,
         default=None,
         help="path to metadata parquet file (default: <dataset-dir>/image_metadata.parquet)",
+    )
+    parser.add_argument(
+        "--load-via-zips",
+        "--zips",
+        action="store_true",
+        dest="load_via_zips",
+        default=False,
+        help="load images from zips (default: %(default)s)",
     )
     parser.add_argument(
         "--batch-size",
