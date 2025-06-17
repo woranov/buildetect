@@ -214,6 +214,7 @@ def main(args):
         lstm_hidden_dim=args.lstm_hidden_dim,
         lstm_layers=args.lstm_layers,
         pretrained_cnn=args.pretrained_cnn,
+        pretrained_cnn_weights=args.cnn_weights,
         cnn_trainable_layers=args.cnn_trainable_layers,
     ).to(device)
 
@@ -317,6 +318,12 @@ if __name__ == "__main__":
         default="resnet18",
         choices=["resnet18", "resnet50"],
         help="CNN backbone (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--cnn-weights",
+        type=str,
+        default="DEFAULT",
+        help="pretrained CNN weights (default: %(default)s, 'MOCO' for pre-trained MoCo resnet50 weights)",
     )
     parser.add_argument(
         "--cnn-trainable-layers",

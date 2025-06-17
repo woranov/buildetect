@@ -1,16 +1,34 @@
 from os import PathLike
-from typing import Self
+from typing import Literal, Self
 
 import torch
 import torch.nn as nn
 import torchvision.models as models
 
 
+def load_moco_encoder_weights():
+    url = "https://zenodo.org/record/7379715/files/moco_tp.pth.tar?download=1"
+    ckpt = torch.hub.load_state_dict_from_url(url, map_location="cpu")
+    state_dict = ckpt["state_dict"]
+
+    new_state = {}
+
+    for k, v in state_dict.items():
+        if k.startswith("module.encoder_q.") and not k.startswith(
+            "module.encoder_q.fc"
+        ):
+            new_key = k.removeprefix("module.encoder_q.")
+            new_state[new_key] = v
+
+    return new_state
+
+
 class ImageSequenceClassifier(nn.Module):
     def __init__(
         self,
         reverse_chronological_order=True,
-        pretrained_cnn="resnet18",
+        pretrained_cnn: Literal["resnet18", "resnet50"] = "resnet18",
+        pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str = "DEFAULT",
         cnn_trainable_layers=0,
         lstm_hidden_dim=256,
         lstm_layers=1,
@@ -21,16 +39,38 @@ class ImageSequenceClassifier(nn.Module):
         self.reverse_chronological_order = reverse_chronological_order
 
         if pretrained_cnn == "resnet18":
-            cnn = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
+            if pretrained_cnn_weights == "MOCO":
+                raise ValueError("MOCO only supported for resnet50")
+
+            weights = models.ResNet18_Weights[pretrained_cnn_weights]
+            cnn = models.resnet18(weights=weights)
             self.cnn_output_dim = cnn.fc.in_features  # 512 for ResNet18
             # Remove the final classification layer
             self.cnn_features = nn.Sequential(*list(cnn.children())[:-1])
         elif pretrained_cnn == "resnet50":
-            cnn = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
+            if pretrained_cnn_weights != "MOCO":
+                weights = models.ResNet50_Weights[pretrained_cnn_weights]
+                cnn = models.resnet50(weights=weights)
+            else:
+                cnn = models.resnet50(weights=None)
+
             self.cnn_output_dim = cnn.fc.in_features  # 2048 for ResNet50
             self.cnn_features = nn.Sequential(*list(cnn.children())[:-1])
+
         else:
             raise NotImplementedError(f"{pretrained_cnn!r} not supported")
+
+        if pretrained_cnn_weights == "MOCO":
+            moco_weights = load_moco_encoder_weights()
+            missing_keys, unexpected_keys = cnn.load_state_dict(
+                moco_weights, strict=False
+            )
+            assert all(k.startswith("fc") for k in missing_keys), (
+                f"unexpected missing keys {missing_keys}"
+            )
+            assert not unexpected_keys, (
+                f"expected no unexpected keys, but got: {unexpected_keys}"
+            )
 
         if cnn_trainable_layers == 0:
             target_params = self.cnn_features.parameters()

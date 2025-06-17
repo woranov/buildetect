@@ -180,15 +180,17 @@ class ImageDataset(Dataset[ImageData]):
     {dataset_dir}/
         ├── images/
         │   ├── 0/
-        │   |   ├── BUILDINGID/
-        │   |   │   ├── BUILDINGID-date1.png
-        │   |   │   ├── BUILDINGID-date2.png
-        │   |   │   └── ...
+        │   │   ├── BUILDINGID.zip
+        │   │   ├── BUILDINGID/
+        │   │   │   ├── BUILDINGID-date1.png
+        │   │   │   ├── BUILDINGID-date2.png
+        │   │   │   └── ...
         │   ├── 2/
-        │   |   ├── BUILDINGID/
-        │   |   │   ├── BUILDINGID-date1.png
-        │   |   │   ├── BUILDINGID-date2.png
-        │   |   │   └── ...
+        │   │   ├── BUILDINGID.zip
+        │   │   ├── BUILDINGID/
+        │   │   │   ├── BUILDINGID-date1.png
+        │   │   │   ├── BUILDINGID-date2.png
+        │   │   │   └── ...
         │   └── 4/
         │       └── ...
         └── dataset.csv
