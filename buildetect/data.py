@@ -359,7 +359,7 @@ def make_dataloader(
     dataset: Dataset[DataT],
     batch_size: int = 1,
     shuffle: bool = True,
-    num_workers: int = 0,
+    num_workers: int = 2,
     pin_memory: bool | None = None,
 ) -> DataLoader[DataT]:
     pin_memory = pin_memory if pin_memory is not None else torch.cuda.is_available()

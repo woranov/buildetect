@@ -1,5 +1,5 @@
 from os import PathLike
-from typing import Literal, Self
+from typing import Literal, Self, TypedDict
 
 import torch
 import torch.nn as nn
@@ -23,6 +23,16 @@ def load_moco_encoder_weights():
     return new_state
 
 
+class ImageSequenceClassifierConfig(TypedDict):
+    reverse_chronological_order: bool
+    pretrained_cnn: Literal["resnet18", "resnet50"]
+    pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str
+    cnn_trainable_layers: int
+    lstm_hidden_dim: int
+    lstm_layers: int
+    lstm_bidirectional: bool
+
+
 class ImageSequenceClassifier(nn.Module):
     def __init__(
         self,
@@ -36,6 +46,16 @@ class ImageSequenceClassifier(nn.Module):
     ):
         super().__init__()
 
+        self.config: ImageSequenceClassifierConfig = {
+            "reverse_chronological_order": reverse_chronological_order,
+            "pretrained_cnn": pretrained_cnn,
+            "pretrained_cnn_weights": pretrained_cnn_weights,
+            "cnn_trainable_layers": cnn_trainable_layers,
+            "lstm_hidden_dim": lstm_hidden_dim,
+            "lstm_layers": lstm_layers,
+            "lstm_bidirectional": lstm_bidirectional,
+        }
+
         self.reverse_chronological_order = reverse_chronological_order
 
         if pretrained_cnn == "resnet18":
@@ -45,8 +65,6 @@ class ImageSequenceClassifier(nn.Module):
             weights = models.ResNet18_Weights[pretrained_cnn_weights]
             cnn = models.resnet18(weights=weights)
             self.cnn_output_dim = cnn.fc.in_features  # 512 for ResNet18
-            # Remove the final classification layer
-            self.cnn_features = nn.Sequential(*list(cnn.children())[:-1])
         elif pretrained_cnn == "resnet50":
             if pretrained_cnn_weights != "MOCO":
                 weights = models.ResNet50_Weights[pretrained_cnn_weights]
@@ -55,7 +73,6 @@ class ImageSequenceClassifier(nn.Module):
                 cnn = models.resnet50(weights=None)
 
             self.cnn_output_dim = cnn.fc.in_features  # 2048 for ResNet50
-            self.cnn_features = nn.Sequential(*list(cnn.children())[:-1])
 
         else:
             raise NotImplementedError(f"{pretrained_cnn!r} not supported")
@@ -72,15 +89,23 @@ class ImageSequenceClassifier(nn.Module):
                 f"expected no unexpected keys, but got: {unexpected_keys}"
             )
 
-        if cnn_trainable_layers == 0:
-            target_params = self.cnn_features.parameters()
-            for param in target_params:
-                param.requires_grad = False
-        else:
-            if cnn_trainable_layers < 0:  # handle -1
-                cnn_trainable_layers = len(list(self.cnn_features.children()))
+        # Remove the final classification layer
+        self.cnn_features = nn.Sequential(*list(cnn.children())[:-1])
 
-            # Unfreeze the last `cnn_trainable_layers` blocks
+        target_params = self.cnn_features.parameters()
+        for param in target_params:
+            param.requires_grad = False
+
+        for module in self.cnn_features.modules():
+            if isinstance(module, nn.BatchNorm1d | nn.BatchNorm2d):
+                # batchnorm layers should continue training while parameters stay frozen
+                module.train()
+
+        if cnn_trainable_layers < 0:  # handle -1
+            cnn_trainable_layers = len(list(self.cnn_features.children()))
+
+        if cnn_trainable_layers:
+            # unfreeze the last `cnn_trainable_layers` blocks
             target_params = list(self.cnn_features.children())[-cnn_trainable_layers:]
             for layer in target_params:
                 for param in layer.parameters():
@@ -124,12 +149,21 @@ class ImageSequenceClassifier(nn.Module):
 
         return logits
 
-    @classmethod
-    def from_saved(cls, save_path: PathLike[str]) -> Self:
-        model = cls()
-        state_dict = torch.load(
+    def save(self, save_path: PathLike[str]) -> None:
+        torch.save(
+            {
+                "state_dict": self.state_dict(),
+                "config": self.config,
+            },
             save_path,
-            map_location=torch.device("gpu" if torch.cuda.is_available() else "cpu"),
         )
-        model.load_state_dict(state_dict)
+
+    @classmethod
+    def from_saved(
+        cls, save_path: PathLike[str], map_location: str | torch.device | None = None
+    ) -> Self:
+        checkpoint = torch.load(save_path, map_location=map_location)
+
+        model = cls(**checkpoint["config"])
+        model.load_state_dict(checkpoint["state_dict"])
         return model

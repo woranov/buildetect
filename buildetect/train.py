@@ -240,7 +240,7 @@ def main(args):
                 Path(args.save_dir) / f"{args.experiment_name}_best_model.pth"
             )
             model_save_path.parent.mkdir(parents=True, exist_ok=True)
-            torch.save(model.state_dict(), model_save_path)
+            model.save(model_save_path)
             print(
                 f"Saved best model to {model_save_path} with validation F1 score: {val_f1:.4f}"
             )
