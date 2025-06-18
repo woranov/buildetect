@@ -177,3 +177,5 @@ cython_debug/
 # Project specific
 dataset/**/*
 saved_models/
+dataset/*.parquet
+dataset/*.tar.gz

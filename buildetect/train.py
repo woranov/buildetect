@@ -1,4 +1,5 @@
 import argparse
+import logging
 from pathlib import Path
 
 import pandas as pd
@@ -24,6 +25,8 @@ from buildetect.data import (
 from buildetect.model import ImageSequenceClassifier
 
 # TODO: use pytorch-lightning
+
+logger = logging.getLogger(__name__ if __name__ != "__main__" else "buildetect.train")
 
 
 def train_epoch(
@@ -70,12 +73,12 @@ def train_epoch(
         processed_batches += 1
 
         if (i + 1) % 20 == 0:
-            print(
-                f"Epoch [{epoch + 1}/{num_epochs}], Batch [{i + 1}/{len(dataloader)}], Loss: {loss.item():.4f}"
+            logger.info(
+                f"epoch [{epoch + 1}/{num_epochs}], batch [{i + 1}/{len(dataloader)}], loss: {loss.item():.4f}"
             )
 
     avg_loss = total_loss / processed_batches if processed_batches > 0 else 0
-    print(f"Epoch [{epoch + 1}/{num_epochs}] Training Loss: {avg_loss:.4f}")
+    logger.info(f"epoch [{epoch + 1}/{num_epochs}] training loss: {avg_loss:.4f}")
     return avg_loss
 
 
@@ -131,19 +134,17 @@ def validate_epoch(
 
     assert isinstance(f1, float)
 
-    print(
-        "\n".join(
-            [
-                f"valid. loss: {avg_loss:.4f}",
-                f"accuracy: {accuracy:.4f}, balanced accuracy: {balanced_accuracy:.4f}",
-                f"mcc: {mcc:.4f}",
-                f"precision: {precision:.4f}",
-                f"recall: {recall:.4f}",
-                f"f1: {f1:.4f}",
-            ]
-        )
-    )
-    return avg_loss, f1
+    for metric in [
+        f"validation loss: {avg_loss:.4f}",
+        f"accuracy: {accuracy:.4f}, balanced accuracy: {balanced_accuracy:.4f}",
+        f"mcc: {mcc:.4f}",
+        f"precision: {precision:.4f}",
+        f"recall: {recall:.4f}",
+        f"f1: {f1:.4f}",
+    ]:
+        logger.info(metric)
+
+    return avg_loss, mcc
 
 
 def get_loss_pos_weight(metadata: pd.DataFrame, train_dataset: Subset[list[ImageData]]):
@@ -159,7 +160,7 @@ def get_loss_pos_weight(metadata: pd.DataFrame, train_dataset: Subset[list[Image
     ].apply(calc_neg_to_pos)
     avg_ratio = building_ratios.mean()
 
-    print(f"bce-loss positive label weight: {avg_ratio:.4f}")
+    logger.info(f"bce-loss positive label weight: {avg_ratio:.4f}")
     return torch.tensor(avg_ratio)
 
 
@@ -176,12 +177,13 @@ def main(args):
     if device is None:
         device = torch.device("cpu")
 
-    print(f"Using device: {device}")
+    logger.info(f"using device: {device}")
 
     img_seq_dataset = ImageSequenceDataset.from_image_dataset(
         ImageDataset.load(
             dataset_dir=args.dataset_dir,
-            metadata_path=args.metadata_file,
+            img_metadata_path=args.img_metadata_file,
+            building_metadata_path=args.building_metadata_file,
             load_imgs_via_zip=args.load_via_zips,
         ),
     )
@@ -225,30 +227,30 @@ def main(args):
     )
     optimizer = optim.Adam(model.parameters(), lr=args.lr)
 
-    best_val_f1 = 0.0
+    best_val_mcc = -1.0
 
     for epoch in range(args.epochs):
-        print(f"--- Epoch {epoch + 1}/{args.epochs} ---")
+        logger.info(f"--- epoch {epoch + 1}/{args.epochs} ---")
         train_epoch(
             model, train_loader, criterion, optimizer, device, epoch, args.epochs
         )
-        _, val_f1 = validate_epoch(model, val_loader, criterion, device)
+        _, val_mcc = validate_epoch(model, val_loader, criterion, device)
 
-        if val_f1 > best_val_f1:
-            best_val_f1 = val_f1
+        if val_mcc > best_val_mcc:
+            best_val_mcc = val_mcc
             model_save_path = (
                 Path(args.save_dir) / f"{args.experiment_name}_best_model.pth"
             )
             model_save_path.parent.mkdir(parents=True, exist_ok=True)
             model.save(model_save_path)
-            print(
-                f"Saved best model to {model_save_path} with validation F1 score: {val_f1:.4f}"
+            logger.info(
+                f"saved best model to {model_save_path} with validation MCC score: {val_mcc:.4f}"
             )
 
-    print("Training finished.")
-    print(f"Best validation F1 score: {best_val_f1:.4f}")
+    logger.info("training finished")
+    logger.info(f"best validation MCC score: {best_val_mcc:.4f}")
 
-    print("Evaluating on test set...")
+    logger.info("evaluating on test set")
     validate_epoch(model, test_loader, criterion, device)
 
 
@@ -261,10 +263,16 @@ if __name__ == "__main__":
         help=f"dataset directory (default: {DEFAULT_DATASET_DIR.relative_to(Path.cwd())})",
     )
     parser.add_argument(
-        "--metadata-file",
+        "--img-metadata-file",
         type=str,
         default=None,
         help="path to metadata parquet file (default: <dataset-dir>/image_metadata.parquet)",
+    )
+    parser.add_argument(
+        "--building-metadata-file",
+        type=str,
+        default=None,
+        help="path to building metadata parquet file (default: <dataset-dir>/building_metadata.parquet)",
     )
     parser.add_argument(
         "--load-via-zips",
@@ -352,7 +360,10 @@ if __name__ == "__main__":
     else:
         args.dataset_dir = Path(args.dataset_dir)
 
-    if args.metadata_file is not None:
-        args.metadata_file = Path(args.metadata_file)
+    if args.img_metadata_file is not None:
+        args.img_metadata_file = Path(args.img_metadata_file)
+
+    if args.building_metadata_file is not None:
+        args.building_metadata_file = Path(args.building_metadata_file)
 
     main(args)

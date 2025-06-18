@@ -1,3 +1,4 @@
+import logging
 import random
 from pathlib import Path
 from pprint import pprint
@@ -6,6 +7,8 @@ import torch
 
 from buildetect.data import ImageData, ImageSequenceDataset, collate_building_series
 from buildetect.model import ImageSequenceClassifier
+
+logger = logging.getLogger(__name__)
 
 
 def predict_sequence(
@@ -48,7 +51,7 @@ def main():
 
         building_img_sequence = dataset[idx]
 
-        print(f"predicting {building_img_sequence[0]['building_id']}")
+        logger.info(f"predicting {building_img_sequence[0]['building_id']}")
 
         true_labels = [img_data["is_constructed"] for img_data in building_img_sequence]
 
@@ -69,4 +72,4 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("exiting...")
+        logger.info("exiting")
