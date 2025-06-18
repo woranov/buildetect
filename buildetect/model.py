@@ -28,6 +28,7 @@ class ImageSequenceClassifierConfig(TypedDict):
     pretrained_cnn: Literal["resnet18", "resnet50"]
     pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str
     cnn_trainable_layers: int
+    dropout: float
     lstm_hidden_dim: int
     lstm_layers: int
     lstm_bidirectional: bool
@@ -36,13 +37,14 @@ class ImageSequenceClassifierConfig(TypedDict):
 class ImageSequenceClassifier(nn.Module):
     def __init__(
         self,
-        reverse_chronological_order=True,
+        reverse_chronological_order: bool =True,
         pretrained_cnn: Literal["resnet18", "resnet50"] = "resnet18",
         pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str = "DEFAULT",
-        cnn_trainable_layers=0,
-        lstm_hidden_dim=256,
-        lstm_layers=1,
-        lstm_bidirectional=True,
+        cnn_trainable_layers: int = 0,
+        dropout: float = 0.3,
+        lstm_hidden_dim: int = 512,
+        lstm_layers: int = 1,
+        lstm_bidirectional: bool = True,
     ):
         super().__init__()
 
@@ -51,6 +53,7 @@ class ImageSequenceClassifier(nn.Module):
             "pretrained_cnn": pretrained_cnn,
             "pretrained_cnn_weights": pretrained_cnn_weights,
             "cnn_trainable_layers": cnn_trainable_layers,
+            "dropout": dropout,
             "lstm_hidden_dim": lstm_hidden_dim,
             "lstm_layers": lstm_layers,
             "lstm_bidirectional": lstm_bidirectional,
@@ -119,7 +122,10 @@ class ImageSequenceClassifier(nn.Module):
             num_layers=lstm_layers,
             batch_first=True,  # expects (batch, seq, feature)
             bidirectional=lstm_bidirectional,
+            dropout=dropout if lstm_layers > 1 else 0.0,
         )
+
+        self.dropout = nn.Dropout(dropout)
 
         self.classifier = nn.Linear(lstm_output_dim, 1)
 
@@ -141,6 +147,8 @@ class ImageSequenceClassifier(nn.Module):
 
         # lstm_out: (batch_size, seq_len, lstm_hidden_dim)
         lstm_out, _ = self.lstm(lstm_in)
+
+        lstm_out = self.dropout(lstm_out)
 
         logits = self.classifier(lstm_out)  # (batch_size, seq_len, num_classes)
 
@@ -164,6 +172,9 @@ class ImageSequenceClassifier(nn.Module):
     ) -> Self:
         checkpoint = torch.load(save_path, map_location=map_location)
 
-        model = cls(**checkpoint["config"])
+        model = cls(
+            dropout=0,  # old default for compatibility
+            **checkpoint["config"]
+        )
         model.load_state_dict(checkpoint["state_dict"])
         return model
