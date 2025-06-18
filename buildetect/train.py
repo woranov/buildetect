@@ -91,6 +91,18 @@ class Metrics(NamedTuple):
     recall: float
     f1: float
 
+    def log(self, prefix: str = "") -> None:
+        if prefix and not prefix.endswith(" "):
+            prefix += " "
+
+        logger.info(f"{prefix}avg_loss: {self.avg_loss:.4f}")
+        logger.info(f"{prefix}accuracy: {self.accuracy:.4f}")
+        logger.info(f"{prefix}balanced_accuracy: {self.balanced_accuracy:.4f}")
+        logger.info(f"{prefix}mcc: {self.mcc:.4f}")
+        logger.info(f"{prefix}precision: {self.precision:.4f}")
+        logger.info(f"{prefix}recall: {self.recall:.4f}")
+        logger.info(f"{prefix}f1: {self.f1:.4f}")
+
 
 def validate_epoch(
     model: ImageSequenceClassifier,
@@ -245,20 +257,11 @@ def main(args):
             model, train_loader, criterion, optimizer, device, epoch, args.epochs
         )
         logger.info(
-            f"epoch [{epoch + 1}/{args.epochs}] training loss: {train_loss:.4f}"
+            f"[epoch {epoch + 1}/{args.epochs}] training loss: {train_loss:.4f}"
         )
 
         epoch_metrics = validate_epoch(model, val_loader, criterion, device)
-
-        for metric in [
-            f"epoch [{epoch + 1}/{args.epochs}] validation loss: {epoch_metrics.avg_loss:.4f}",
-            f"epoch [{epoch + 1}/{args.epochs}] accuracy: {epoch_metrics.accuracy:.4f}, balanced accuracy: {epoch_metrics.balanced_accuracy:.4f}",
-            f"epoch [{epoch + 1}/{args.epochs}] mcc: {epoch_metrics.mcc:.4f}",
-            f"epoch [{epoch + 1}/{args.epochs}] precision: {epoch_metrics.precision:.4f}",
-            f"epoch [{epoch + 1}/{args.epochs}] recall: {epoch_metrics.recall:.4f}",
-            f"epoch [{epoch + 1}/{args.epochs}] f1: {epoch_metrics.f1:.4f}",
-        ]:
-            logger.info(metric)
+        epoch_metrics.log(prefix=f"[epoch {epoch + 1}/{args.epochs}] ")
 
         if epoch_metrics.mcc > best_val_mcc:
             best_val_mcc = epoch_metrics.mcc
@@ -271,7 +274,7 @@ def main(args):
                 f"saved best model to {model_save_path} with validation MCC score: {epoch_metrics.mcc:.4f}"
             )
 
-        if (epoch + 1) % args.checkpoint_every == 0:
+        if args.checkpoint_every > 0 and (epoch + 1) % args.checkpoint_every == 0:
             filename = f"{args.experiment_name}_epoch={epoch + 1}_l={epoch_metrics.avg_loss:.4f}_mcc={epoch_metrics.mcc:.4f}_f1={epoch_metrics.f1:.4f}.pth"
             model_save_path = Path(args.save_dir) / filename
             model_save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -282,7 +285,8 @@ def main(args):
     logger.info(f"best validation MCC score: {best_val_mcc:.4f}")
 
     logger.info("evaluating on test set")
-    validate_epoch(model, test_loader, criterion, device)
+    test_metrics = validate_epoch(model, test_loader, criterion, device)
+    test_metrics.log(prefix="[test set] ")
 
 
 if __name__ == "__main__":
@@ -342,7 +346,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--lstm-hidden-dim",
         type=int,
-        default=256,
+        default=512,
         help="LSTM hidden dimensions (default: %(default)s)",
     )
     parser.add_argument(
@@ -387,7 +391,7 @@ if __name__ == "__main__":
         "--checkpoint-every",
         type=int,
         default=1,
-        help="save model checkpoint every N epochs (default: %(default)s)",
+        help="save model checkpoint every N epochs (0 to disable, default: %(default)s)",
     )
 
     args = parser.parse_args()
