@@ -1,6 +1,7 @@
 import argparse
 import logging
 from pathlib import Path
+from typing import NamedTuple
 
 import pandas as pd
 import torch
@@ -78,8 +79,17 @@ def train_epoch(
             )
 
     avg_loss = total_loss / processed_batches if processed_batches > 0 else 0
-    logger.info(f"epoch [{epoch + 1}/{num_epochs}] training loss: {avg_loss:.4f}")
     return avg_loss
+
+
+class Metrics(NamedTuple):
+    avg_loss: float
+    accuracy: float
+    balanced_accuracy: float
+    mcc: float
+    precision: float
+    recall: float
+    f1: float
 
 
 def validate_epoch(
@@ -87,7 +97,7 @@ def validate_epoch(
     dataloader: DataLoader,
     criterion: nn.Module,
     device: torch.device,
-) -> tuple[float, float]:
+) -> Metrics:
     model.eval()
     total_loss = 0
     total_correct_images = 0
@@ -133,18 +143,18 @@ def validate_epoch(
     f1 = f1_score(all_targets, all_outputs)
 
     assert isinstance(f1, float)
+    assert isinstance(precision, float)
+    assert isinstance(recall, float)
 
-    for metric in [
-        f"validation loss: {avg_loss:.4f}",
-        f"accuracy: {accuracy:.4f}, balanced accuracy: {balanced_accuracy:.4f}",
-        f"mcc: {mcc:.4f}",
-        f"precision: {precision:.4f}",
-        f"recall: {recall:.4f}",
-        f"f1: {f1:.4f}",
-    ]:
-        logger.info(metric)
-
-    return avg_loss, mcc
+    return Metrics(
+        avg_loss=avg_loss,
+        accuracy=accuracy,
+        balanced_accuracy=balanced_accuracy,
+        mcc=mcc,
+        precision=precision,
+        recall=recall,
+        f1=f1,
+    )
 
 
 def get_loss_pos_weight(metadata: pd.DataFrame, train_dataset: Subset[list[ImageData]]):
@@ -231,21 +241,42 @@ def main(args):
 
     for epoch in range(args.epochs):
         logger.info(f"--- epoch {epoch + 1}/{args.epochs} ---")
-        train_epoch(
+        train_loss = train_epoch(
             model, train_loader, criterion, optimizer, device, epoch, args.epochs
         )
-        _, val_mcc = validate_epoch(model, val_loader, criterion, device)
+        logger.info(
+            f"epoch [{epoch + 1}/{args.epochs}] training loss: {train_loss:.4f}"
+        )
 
-        if val_mcc > best_val_mcc:
-            best_val_mcc = val_mcc
+        epoch_metrics = validate_epoch(model, val_loader, criterion, device)
+
+        for metric in [
+            f"epoch [{epoch + 1}/{args.epochs}] validation loss: {epoch_metrics.avg_loss:.4f}",
+            f"epoch [{epoch + 1}/{args.epochs}] accuracy: {epoch_metrics.accuracy:.4f}, balanced accuracy: {epoch_metrics.balanced_accuracy:.4f}",
+            f"epoch [{epoch + 1}/{args.epochs}] mcc: {epoch_metrics.mcc:.4f}",
+            f"epoch [{epoch + 1}/{args.epochs}] precision: {epoch_metrics.precision:.4f}",
+            f"epoch [{epoch + 1}/{args.epochs}] recall: {epoch_metrics.recall:.4f}",
+            f"epoch [{epoch + 1}/{args.epochs}] f1: {epoch_metrics.f1:.4f}",
+        ]:
+            logger.info(metric)
+
+        if epoch_metrics.mcc > best_val_mcc:
+            best_val_mcc = epoch_metrics.mcc
             model_save_path = (
                 Path(args.save_dir) / f"{args.experiment_name}_best_model.pth"
             )
             model_save_path.parent.mkdir(parents=True, exist_ok=True)
             model.save(model_save_path)
             logger.info(
-                f"saved best model to {model_save_path} with validation MCC score: {val_mcc:.4f}"
+                f"saved best model to {model_save_path} with validation MCC score: {epoch_metrics.mcc:.4f}"
             )
+
+        if (epoch + 1) % args.checkpoint_every == 0:
+            filename = f"{args.experiment_name}_epoch={epoch + 1}_l={epoch_metrics.avg_loss:.4f}_mcc={epoch_metrics.mcc:.4f}_f1={epoch_metrics.f1:.4f}.pth"
+            model_save_path = Path(args.save_dir) / filename
+            model_save_path.parent.mkdir(parents=True, exist_ok=True)
+            model.save(model_save_path)
+            logger.info(f"saved model checkpoint to {model_save_path}")
 
     logger.info("training finished")
     logger.info(f"best validation MCC score: {best_val_mcc:.4f}")
@@ -351,6 +382,12 @@ if __name__ == "__main__":
         type=str,
         default="cnn_lstm",
         help="name for this experiment run (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=1,
+        help="save model checkpoint every N epochs (default: %(default)s)",
     )
 
     args = parser.parse_args()
