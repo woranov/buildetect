@@ -1,4 +1,5 @@
 from os import PathLike
+from pathlib import Path
 from typing import Literal, Self, TypedDict
 
 import torch
@@ -23,7 +24,7 @@ def load_moco_encoder_weights():
     return new_state
 
 
-class ImageSequenceClassifierConfig(TypedDict):
+class ImageSequenceModelConfig(TypedDict):
     reverse_chronological_order: bool
     pretrained_cnn: Literal["resnet18", "resnet50"]
     pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str
@@ -34,10 +35,10 @@ class ImageSequenceClassifierConfig(TypedDict):
     lstm_bidirectional: bool
 
 
-class ImageSequenceClassifier(nn.Module):
+class ImageSequenceFeatures(nn.Module):
     def __init__(
         self,
-        reverse_chronological_order: bool =True,
+        reverse_chronological_order: bool = True,
         pretrained_cnn: Literal["resnet18", "resnet50"] = "resnet18",
         pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str = "DEFAULT",
         cnn_trainable_layers: int = 0,
@@ -48,7 +49,7 @@ class ImageSequenceClassifier(nn.Module):
     ):
         super().__init__()
 
-        self.config: ImageSequenceClassifierConfig = {
+        self.config: ImageSequenceModelConfig = {
             "reverse_chronological_order": reverse_chronological_order,
             "pretrained_cnn": pretrained_cnn,
             "pretrained_cnn_weights": pretrained_cnn_weights,
@@ -114,7 +115,9 @@ class ImageSequenceClassifier(nn.Module):
                 for param in layer.parameters():
                     param.requires_grad = True
 
-        lstm_output_dim = lstm_hidden_dim * 2 if lstm_bidirectional else lstm_hidden_dim
+        self.lstm_output_dim = (
+            lstm_hidden_dim * 2 if lstm_bidirectional else lstm_hidden_dim
+        )
 
         self.lstm = nn.LSTM(
             input_size=self.cnn_output_dim,
@@ -125,11 +128,7 @@ class ImageSequenceClassifier(nn.Module):
             dropout=dropout if lstm_layers > 1 else 0.0,
         )
 
-        self.dropout = nn.Dropout(dropout)
-
-        self.classifier = nn.Linear(lstm_output_dim, 1)
-
-    def forward(self, img_batch: torch.Tensor) -> torch.Tensor:
+    def forward(self, img_batch: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self.reverse_chronological_order:
             # start with most recent image
             img_batch = torch.flip(img_batch, dims=[1])
@@ -146,16 +145,12 @@ class ImageSequenceClassifier(nn.Module):
         # TODO: pack_padded_sequence for better performance with variable-length sequences
 
         # lstm_out: (batch_size, seq_len, lstm_hidden_dim)
-        lstm_out, _ = self.lstm(lstm_in)
-
-        lstm_out = self.dropout(lstm_out)
-
-        logits = self.classifier(lstm_out)  # (batch_size, seq_len, num_classes)
+        lstm_out, (_, lstm_hidden) = self.lstm(lstm_in)
 
         if self.reverse_chronological_order:
-            logits = torch.flip(logits, dims=[1])
+            lstm_out = torch.flip(lstm_out, dims=[1])
 
-        return logits
+        return lstm_out, lstm_hidden
 
     def save(self, save_path: PathLike[str]) -> None:
         torch.save(
@@ -174,7 +169,148 @@ class ImageSequenceClassifier(nn.Module):
 
         model = cls(
             dropout=0,  # old default for compatibility
-            **checkpoint["config"]
+            **checkpoint["config"],
         )
         model.load_state_dict(checkpoint["state_dict"])
         return model
+
+
+class ImageSequenceClassifier(nn.Module):
+    def __init__(self, feature_model: ImageSequenceFeatures):
+        super().__init__()
+        self.config = {}
+        self.feature_model = feature_model
+        self.dropout = nn.Dropout(feature_model.config["dropout"])
+        self.classifier = nn.Linear(self.feature_model.lstm_output_dim, 1)
+
+    def forward(self, img_batch: torch.Tensor) -> torch.Tensor:
+        lstm_out, _ = self.feature_model(img_batch)
+
+        out = self.dropout(lstm_out)
+        logits = self.classifier(out)
+
+        return logits
+
+    def save(self, save_path: PathLike[str]) -> None:
+        save_path = Path(save_path)
+        feature_model_save_path = save_path.with_suffix(".feature_model.pth")
+        self.feature_model.save(feature_model_save_path)
+
+        torch.save(
+            {
+                "state_dict": self.state_dict(),
+                "config": self.config,
+            },
+            save_path,
+        )
+
+    @classmethod
+    def from_saved(
+        cls,
+        save_path: PathLike[str],
+        feature_model: ImageSequenceFeatures,
+        map_location: str | torch.device | None = None,
+    ) -> Self:
+        checkpoint = torch.load(save_path, map_location=map_location)
+
+        model = cls(feature_model=feature_model, **checkpoint["config"])
+        model.load_state_dict(checkpoint["state_dict"])
+        return model
+
+
+class BuildingMetaModelConfig(TypedDict):
+    input_dim: int
+    output_dim: int
+    hidden_dim: int
+    dropout: float
+
+
+class BuildingMetaModel(nn.Module):
+    def __init__(
+        self,
+        input_dim: int,
+        output_dim: int,
+        hidden_dim: int = 64,
+        dropout: float = 0.3,
+    ):
+        super().__init__()
+        self.config: BuildingMetaModelConfig = {
+            "input_dim": input_dim,
+            "output_dim": output_dim,
+            "hidden_dim": hidden_dim,
+            "dropout": dropout,
+        }
+
+        self.input_dim = input_dim
+        self.output_dim = output_dim
+
+        self.model = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, output_dim),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.model(x)
+
+    def save(self, save_path: PathLike[str]) -> None:
+        torch.save(
+            {
+                "state_dict": self.state_dict(),
+                "config": self.config,
+            },
+            save_path,
+        )
+
+    @classmethod
+    def from_saved(
+        cls, save_path: PathLike[str], map_location: str | torch.device | None = None
+    ) -> Self:
+        checkpoint = torch.load(save_path, map_location=map_location)
+
+        model = cls(**checkpoint["config"])
+        model.load_state_dict(checkpoint["state_dict"])
+        return model
+
+
+class FusionModel(nn.Module):
+    def __init__(
+        self,
+        img_feature_model: ImageSequenceFeatures,
+        meta_model: BuildingMetaModel,
+        hidden_dim: int = 128,
+        dropout: float = 0.3,
+    ):
+        super().__init__()
+        self.config = {
+            "dropout": dropout,
+            "hidden_dim": hidden_dim,
+        }
+
+        self.img_feature_model = img_feature_model
+        self.meta_model = meta_model
+        self.dropout = nn.Dropout(dropout)
+
+        self.regression_head = nn.Sequential(
+            nn.Linear(
+                img_feature_model.lstm_output_dim + meta_model.output_dim,
+                hidden_dim,
+            ),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+        )
+
+    def forward(
+        self, img_batch: torch.Tensor, meta_features: torch.Tensor
+    ) -> torch.Tensor:
+        _, lstm_last_hidden = self.img_feature_model(img_batch)
+        meta_out = self.meta_model(meta_features)
+
+        combined = torch.cat((lstm_last_hidden, meta_out), dim=-1)
+        combined = self.dropout(combined)
+
+        out = self.regression_head(combined)
+
+        return out

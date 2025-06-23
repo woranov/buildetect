@@ -1,0 +1,211 @@
+from os import PathLike
+from typing import Literal, Self, TypedDict
+
+import torch
+import torch.nn as nn
+import torchvision.models as models
+from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
+
+
+def load_moco_encoder_weights():
+    """Load MoCo encoder weights from Zenodo.
+
+    Returns:
+        dict: State dictionary with MoCo encoder weights
+    """
+    url = "https://zenodo.org/record/7379715/files/moco_tp.pth.tar?download=1"
+    ckpt = torch.hub.load_state_dict_from_url(url, map_location="cpu")
+    state_dict = ckpt["state_dict"]
+
+    new_state = {}
+
+    for k, v in state_dict.items():
+        if k.startswith("module.encoder_q.") and not k.startswith(
+            "module.encoder_q.fc"
+        ):
+            new_key = k.removeprefix("module.encoder_q.")
+            new_state[new_key] = v
+
+    return new_state
+
+
+class ImageSequenceModelConfig(TypedDict):
+    reverse_chronological_order: bool
+    pretrained_cnn: Literal["resnet18", "resnet34", "resnet50"]
+    pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str
+    cnn_trainable_layers: int
+    dropout: float
+    lstm_hidden_dim: int
+    lstm_layers: int
+    lstm_bidirectional: bool
+
+
+class ImageFeatureExtractor(nn.Module):
+    def __init__(
+        self,
+        reverse_chronological_order: bool = True,
+        pretrained_cnn: Literal["resnet18", "resnet34", "resnet50"] = "resnet18",
+        pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str = "DEFAULT",
+        cnn_trainable_layers: int = 2,
+        dropout: float = 0.3,
+        lstm_hidden_dim: int = 512,
+        lstm_layers: int = 1,
+        lstm_bidirectional: bool = True,
+    ):
+        super().__init__()
+
+        self.config: ImageSequenceModelConfig = {
+            "reverse_chronological_order": reverse_chronological_order,
+            "pretrained_cnn": pretrained_cnn,
+            "pretrained_cnn_weights": pretrained_cnn_weights,
+            "cnn_trainable_layers": cnn_trainable_layers,
+            "dropout": dropout,
+            "lstm_hidden_dim": lstm_hidden_dim,
+            "lstm_layers": lstm_layers,
+            "lstm_bidirectional": lstm_bidirectional,
+        }
+
+        self.reverse_chronological_order = reverse_chronological_order
+
+        if pretrained_cnn == "resnet18":
+            if pretrained_cnn_weights == "MOCO":
+                raise ValueError("MOCO only supported for resnet50")
+
+            weights = models.ResNet18_Weights[pretrained_cnn_weights]
+            cnn = models.resnet18(weights=weights)
+            self.cnn_output_dim = cnn.fc.in_features  # 512 for ResNet18
+        elif pretrained_cnn == "resnet34":
+            if pretrained_cnn_weights == "MOCO":
+                raise ValueError("MOCO only supported for resnet50")
+
+            weights = models.ResNet34_Weights[pretrained_cnn_weights]
+            cnn = models.resnet34(weights=weights)
+            self.cnn_output_dim = cnn.fc.in_features
+        elif pretrained_cnn == "resnet50":
+            if pretrained_cnn_weights != "MOCO":
+                weights = models.ResNet50_Weights[pretrained_cnn_weights]
+                cnn = models.resnet50(weights=weights)
+            else:
+                cnn = models.resnet50(weights=None)
+
+            self.cnn_output_dim = cnn.fc.in_features  # 2048 for ResNet50
+
+        else:
+            raise NotImplementedError(f"{pretrained_cnn!r} not supported")
+
+        if pretrained_cnn_weights == "MOCO":
+            moco_weights = load_moco_encoder_weights()
+            missing_keys, unexpected_keys = cnn.load_state_dict(
+                moco_weights, strict=False
+            )
+            assert all(k.startswith("fc") for k in missing_keys), (
+                f"unexpected missing keys {missing_keys}"
+            )
+            assert not unexpected_keys, (
+                f"expected no unexpected keys, but got: {unexpected_keys}"
+            )
+
+        # Remove the final classification layer
+        self.cnn_features = nn.Sequential(*list(cnn.children())[:-1])
+
+        target_params = self.cnn_features.parameters()
+        for param in target_params:
+            param.requires_grad = False
+
+        for module in self.cnn_features.modules():
+            if isinstance(module, nn.BatchNorm1d | nn.BatchNorm2d):
+                # batchnorm layers should continue training while parameters stay frozen
+                module.train()
+
+        if cnn_trainable_layers < 0:  # handle -1
+            cnn_trainable_layers = len(list(self.cnn_features.children()))
+
+        if cnn_trainable_layers:
+            # unfreeze the last `cnn_trainable_layers` blocks
+            target_params = list(self.cnn_features.children())[-cnn_trainable_layers:]
+            for layer in target_params:
+                for param in layer.parameters():
+                    param.requires_grad = True
+
+        self.age_emb = nn.Linear(1, 32)
+
+        lstm_input_dim = self.cnn_output_dim + 32
+
+        self.lstm_output_dim = (
+            lstm_hidden_dim * 2 if lstm_bidirectional else lstm_hidden_dim
+        )
+
+        self.lstm = nn.LSTM(
+            input_size=lstm_input_dim,
+            hidden_size=lstm_hidden_dim,
+            num_layers=lstm_layers,
+            batch_first=True,  # expects (batch, seq, feature)
+            bidirectional=lstm_bidirectional,
+            dropout=dropout if lstm_layers > 1 else 0.0,
+        )
+
+    def forward(
+        self,
+        img_batch: torch.Tensor,
+        img_date_batch: torch.Tensor,
+        lengths: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.reverse_chronological_order:
+            # start with most recent image
+            img_batch = torch.flip(img_batch, dims=[1])
+
+        batch_size, seq_len, C, H, W = img_batch.shape
+
+        # reshape to (batch_size * seq_len, C, H, W) to process all images in the batch
+        cnn_in = img_batch.view(batch_size * seq_len, C, H, W)
+        cnn_out_features = self.cnn_features(cnn_in)
+        cnn_out_flat = torch.flatten(cnn_out_features, 1)
+
+        age_emb = self.age_emb(img_date_batch.unsqueeze(-1))
+        lstm_in = cnn_out_flat.view(batch_size, seq_len, self.cnn_output_dim)
+        lstm_in = torch.cat((lstm_in, age_emb), dim=-1)
+
+        lengths_cpu = lengths.cpu()
+
+        packed_input = pack_padded_sequence(
+            lstm_in,
+            lengths_cpu,
+            batch_first=True,
+            enforce_sorted=False,  # allow unsorted lengths
+        )
+
+        packed_output, (h_n, c_n) = self.lstm(packed_input)
+
+        # unpack the sequences back to padded format
+        lstm_out, output_lengths = pad_packed_sequence(
+            packed_output,
+            batch_first=True,
+            total_length=seq_len,
+        )
+
+        if self.reverse_chronological_order:
+            lstm_out = torch.flip(lstm_out, dims=[1])
+
+        return lstm_out, h_n
+
+    def save(self, save_path: PathLike[str]) -> None:
+        torch.save(
+            {
+                "state_dict": self.state_dict(),
+                "config": self.config,
+            },
+            save_path,
+        )
+
+    @classmethod
+    def from_saved(
+        cls, save_path: PathLike[str], map_location: str | torch.device | None = None
+    ) -> Self:
+        checkpoint = torch.load(save_path, map_location=map_location)
+
+        model = cls(
+            dropout=0,  # old default for compatibility
+            **checkpoint["config"],
+        )
+        model.load_state_dict(checkpoint["state_dict"])
+        return model

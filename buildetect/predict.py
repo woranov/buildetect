@@ -5,14 +5,18 @@ from pprint import pprint
 
 import torch
 
-from buildetect.data import ImageData, ImageSequenceDataset, collate_building_series
+from buildetect.data import (
+    BuildingImageData,
+    BuildingImageSequenceDataset,
+    collate_building_series,
+)
 from buildetect.model import ImageSequenceClassifier
 
 logger = logging.getLogger(__name__)
 
 
 def predict_sequence(
-    model: ImageSequenceClassifier, building_img_sequence: list[ImageData]
+    model: ImageSequenceClassifier, building_img_sequence: list[BuildingImageData]
 ) -> torch.Tensor:
     model.eval()
     with torch.no_grad():
@@ -26,8 +30,8 @@ def predict_sequence(
 
 
 def predict_first_construction(
-    model: ImageSequenceClassifier, building_img_sequence: list[ImageData]
-) -> ImageData | None:
+    model: ImageSequenceClassifier, building_img_sequence: list[BuildingImageData]
+) -> BuildingImageData | None:
     probabilities = predict_sequence(model, building_img_sequence)
 
     # get index of first image with probability >= 0.5
@@ -41,7 +45,7 @@ def predict_first_construction(
 
 
 def main():
-    dataset = ImageSequenceDataset()
+    dataset = BuildingImageSequenceDataset()
     model = ImageSequenceClassifier.from_saved(
         Path("./saved_models/cnn_lstm2_best_model.pth")
     )

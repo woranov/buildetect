@@ -18,9 +18,9 @@ from torch.utils.data import DataLoader, Subset, random_split
 
 from buildetect.data import (
     DEFAULT_DATASET_DIR,
-    ImageData,
-    ImageDataset,
-    ImageSequenceDataset,
+    BuildingImageData,
+    BuildingImageDataset,
+    BuildingImageSequenceDataset,
     make_dataloader,
 )
 from buildetect.model import ImageSequenceClassifier
@@ -169,7 +169,7 @@ def validate_epoch(
     )
 
 
-def get_loss_pos_weight(metadata: pd.DataFrame, train_dataset: Subset[list[ImageData]]):
+def get_loss_pos_weight(metadata: pd.DataFrame, train_dataset: Subset[list[BuildingImageData]]):
     train_metadata = metadata.iloc[list(train_dataset.indices)]
 
     def calc_neg_to_pos(series):
@@ -201,10 +201,10 @@ def main(args):
 
     logger.info(f"using device: {device}")
 
-    img_seq_dataset = ImageSequenceDataset.from_image_dataset(
-        ImageDataset.load(
+    img_seq_dataset = BuildingImageSequenceDataset.from_image_dataset(
+        BuildingImageDataset.load(
             dataset_dir=args.dataset_dir,
-            img_metadata_path=args.img_metadata_file,
+            image_metadata_path=args.img_metadata_file,
             building_metadata_path=args.building_metadata_file,
             load_imgs_via_zip=args.load_via_zips,
         ),
@@ -244,7 +244,7 @@ def main(args):
 
     criterion = nn.BCEWithLogitsLoss(
         pos_weight=get_loss_pos_weight(
-            img_seq_dataset.metadata, train_dataset=train_dataset
+            img_seq_dataset.image_metadata, train_dataset=train_dataset
         ).to(device)
     )
     optimizer = optim.Adam(model.parameters(), lr=args.lr)
