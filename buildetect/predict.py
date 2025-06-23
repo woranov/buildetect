@@ -43,7 +43,7 @@ def predict_first_construction(
 def main():
     dataset = ImageSequenceDataset()
     model = ImageSequenceClassifier.from_saved(
-        Path("./saved_models/cnn_lstm_best_model.pth")
+        Path("./saved_models/cnn_lstm2_best_model.pth")
     )
 
     while True:
