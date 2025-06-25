@@ -179,3 +179,4 @@ dataset/**/*
 saved_models/
 dataset/*.parquet
 dataset/*.tar.gz
+lightning_logs/
