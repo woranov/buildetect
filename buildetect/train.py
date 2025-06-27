@@ -169,7 +169,9 @@ def validate_epoch(
     )
 
 
-def get_loss_pos_weight(metadata: pd.DataFrame, train_dataset: Subset[list[BuildingImageData]]):
+def get_loss_pos_weight(
+    metadata: pd.DataFrame, train_dataset: Subset[list[BuildingImageData]]
+):
     train_metadata = metadata.iloc[list(train_dataset.indices)]
 
     def calc_neg_to_pos(series):

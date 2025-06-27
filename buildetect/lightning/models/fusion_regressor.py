@@ -94,10 +94,8 @@ class LightningFusionRegressor(L.LightningModule):
         )
 
         if self.transformer is not None:
-            target_years = self.transformer.inverse_scale_building_age(
-                targets.cpu().numpy()
-            )
-            pred_years = self.transformer.inverse_scale_building_age(
+            target_years = self.transformer.inverse_scale_age(targets.cpu().numpy())
+            pred_years = self.transformer.inverse_scale_age(
                 preds.cpu().detach().numpy()
             )
             self.train_rmse(
@@ -131,10 +129,8 @@ class LightningFusionRegressor(L.LightningModule):
         )
 
         if self.transformer is not None:
-            target_years = self.transformer.inverse_scale_building_age(
-                targets.cpu().numpy()
-            )
-            pred_years = self.transformer.inverse_scale_building_age(
+            target_years = self.transformer.inverse_scale_age(targets.cpu().numpy())
+            pred_years = self.transformer.inverse_scale_age(
                 preds.cpu().detach().numpy()
             )
             self.val_rmse(

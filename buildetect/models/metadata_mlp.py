@@ -15,22 +15,24 @@ class MetadataMLP(nn.Module):
         layers = []
 
         def add_layer(layer_cls: type[nn.Linear], *, out_features: int, **kwargs):
-            layers.extend([
-                layer_cls(out_features=out_features, **kwargs),
-                nn.LayerNorm(out_features),
-                nn.ReLU(),
-                nn.Dropout(dropout),
-            ])
+            layers.extend(
+                [
+                    layer_cls(out_features=out_features, **kwargs),
+                    nn.LayerNorm(out_features),
+                    nn.ReLU(),
+                    nn.Dropout(dropout),
+                ]
+            )
 
         for i, hidden_dim in enumerate(hidden_dims):
             if i == 0:
                 add_layer(nn.LazyLinear, out_features=hidden_dim)
             else:
-                add_layer(nn.Linear, out_features=hidden_dim, in_features=hidden_dims[i - 1])
+                add_layer(
+                    nn.Linear, out_features=hidden_dim, in_features=hidden_dims[i - 1]
+                )
 
-        layers.append(
-            nn.Linear(in_features=hidden_dims[-1], out_features=output_dim)
-        )
+        layers.append(nn.Linear(in_features=hidden_dims[-1], out_features=output_dim))
         self.model = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

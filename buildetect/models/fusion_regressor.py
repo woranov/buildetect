@@ -61,7 +61,10 @@ class FusionRegressor(nn.Module):
         _, h_n = self.img_feature_model(img_batch, img_age_batch, lengths)
         meta_out = self.meta_model(meta_features)
 
-        combined = torch.cat((extract_final_lstm_output(self.img_feature_model.lstm, h_n), meta_out), dim=-1)
+        combined = torch.cat(
+            (extract_final_lstm_output(self.img_feature_model.lstm, h_n), meta_out),
+            dim=-1,
+        )
         combined = self.dropout(combined)
 
         out = self.fusion_network(combined)
