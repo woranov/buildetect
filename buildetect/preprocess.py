@@ -1,9 +1,15 @@
+import functools
 import logging
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import scipy.sparse
+import torch
+from matplotlib.path import Path as GeoPath
+from numpy.typing import NDArray
+from PIL import Image
+from shapely import MultiPolygon, Polygon, wkt
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer, make_column_selector
 from sklearn.exceptions import NotFittedError
@@ -367,3 +373,83 @@ def get_or_create_building_metadata(
         logger.info(f"saved building metadata to {path}")
 
         return metadata
+
+
+def geo_to_pixel(
+    x: float,
+    y: float,
+    bounds_xmin: float,
+    bounds_ymin: float,
+    bounds_xmax: float,
+    bounds_ymax: float,
+    image_width: int,
+    image_height: int,
+) -> tuple[float, float]:
+    x_px = (x - bounds_xmin) / (bounds_xmax - bounds_xmin) * image_width
+    y_px = image_height - (y - bounds_ymin) / (bounds_ymax - bounds_ymin) * image_height
+    return x_px, y_px
+
+
+def add_polygon_mask_to_img(
+    rgb_image: Image.Image,
+    geometry_wkt: str,
+    buffer_size: int = 0,
+) -> Image.Image:
+    rgb_array = np.array(rgb_image)
+
+    if rgb_array.ndim != 3 or rgb_array.shape[2] != 3:
+        raise ValueError("rgb_image must be an RGB PIL Image")
+
+    image_height, image_width = rgb_array.shape[:2]
+    geom = wkt.loads(geometry_wkt)
+
+    bounds_xmin, bounds_ymin, bounds_xmax, bounds_ymax = geom.bounds
+    bounds_xmin -= buffer_size
+    bounds_ymin -= buffer_size
+    bounds_xmax += buffer_size
+    bounds_ymax += buffer_size
+    to_pixel = functools.partial(
+        geo_to_pixel,
+        bounds_xmin=bounds_xmin,
+        bounds_ymin=bounds_ymin,
+        bounds_xmax=bounds_xmax,
+        bounds_ymax=bounds_ymax,
+        image_width=image_width,
+        image_height=image_height,
+    )
+
+    y_coords, x_coords = np.mgrid[0:image_height, 0:image_width]
+    points = np.column_stack((x_coords.ravel(), y_coords.ravel()))
+
+    alpha_channel = np.zeros((image_height, image_width), dtype=np.uint8)
+
+    if isinstance(geom, MultiPolygon):
+        polygons = geom.geoms
+    else:
+        assert isinstance(geom, Polygon)
+        polygons = [geom]
+
+    for poly in polygons:
+        exterior_coords = np.array(
+            [to_pixel(x, y) for x, y in poly.exterior.coords]
+        )
+        exterior_path = GeoPath(exterior_coords)
+
+        exterior_mask = exterior_path.contains_points(points).reshape(
+            image_height, image_width
+        )
+
+        alpha_channel[exterior_mask] = 255
+
+        # subtract holes (interior rings)
+        for interior in poly.interiors:
+            interior_coords = np.array([to_pixel(x, y) for x, y in interior.coords])
+            interior_path = GeoPath(interior_coords)
+            interior_mask = interior_path.contains_points(points).reshape(
+                image_height, image_width
+            )
+            alpha_channel[interior_mask] = 0
+
+    rgba_array = np.concatenate([rgb_array, alpha_channel[..., np.newaxis]], axis=2)
+
+    return Image.fromarray(rgba_array, mode="RGBA")

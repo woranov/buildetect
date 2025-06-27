@@ -47,6 +47,7 @@ class ImageFeatureExtractor(nn.Module):
         pretrained_cnn: Literal["resnet18", "resnet34", "resnet50"] = "resnet18",
         pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str = "DEFAULT",
         cnn_trainable_layers: int = 2,
+        input_channels: Literal[3, 4] = 4,
         dropout: float = 0.3,
         lstm_hidden_dim: int = 512,
         lstm_layers: int = 1,
@@ -105,24 +106,40 @@ class ImageFeatureExtractor(nn.Module):
                 f"expected no unexpected keys, but got: {unexpected_keys}"
             )
 
-        # Remove the final classification layer
-        self.cnn_features = nn.Sequential(*list(cnn.children())[:-1])
+        cnn.fc = nn.Identity() # type: ignore
 
-        target_params = self.cnn_features.parameters()
+        if input_channels == 4:
+            old_conv = cnn.conv1
+
+            cnn.conv1 = nn.Conv2d(
+                in_channels=4,
+                out_channels=old_conv.out_channels,
+                kernel_size=old_conv.kernel_size, # type: ignore
+                stride=old_conv.stride, # type: ignore
+                padding=old_conv.padding, # type: ignore
+                bias=old_conv.bias is not None
+            )
+
+            with torch.no_grad():
+                cnn.conv1.weight[:, :3] = old_conv.weight
+
+        self.cnn = cnn
+
+        target_params = self.cnn.parameters()
         for param in target_params:
             param.requires_grad = False
 
-        for module in self.cnn_features.modules():
+        for module in self.cnn.modules():
             if isinstance(module, nn.BatchNorm1d | nn.BatchNorm2d):
                 # batchnorm layers should continue training while parameters stay frozen
                 module.train()
 
         if cnn_trainable_layers < 0:  # handle -1
-            cnn_trainable_layers = len(list(self.cnn_features.children()))
+            cnn_trainable_layers = len(list(self.cnn.children()))
 
         if cnn_trainable_layers:
             # unfreeze the last `cnn_trainable_layers` blocks
-            target_params = list(self.cnn_features.children())[-cnn_trainable_layers:]
+            target_params = list(self.cnn.children())[-cnn_trainable_layers:]
             for layer in target_params:
                 for param in layer.parameters():
                     param.requires_grad = True
@@ -147,7 +164,7 @@ class ImageFeatureExtractor(nn.Module):
     def forward(
         self,
         img_batch: torch.Tensor,
-        img_date_batch: torch.Tensor,
+        img_age_batch: torch.Tensor,
         lengths: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.reverse_chronological_order:
@@ -158,10 +175,10 @@ class ImageFeatureExtractor(nn.Module):
 
         # reshape to (batch_size * seq_len, C, H, W) to process all images in the batch
         cnn_in = img_batch.view(batch_size * seq_len, C, H, W)
-        cnn_out_features = self.cnn_features(cnn_in)
+        cnn_out_features = self.cnn(cnn_in)
         cnn_out_flat = torch.flatten(cnn_out_features, 1)
 
-        age_emb = self.age_emb(img_date_batch.unsqueeze(-1))
+        age_emb = self.age_emb(img_age_batch.unsqueeze(-1))
         lstm_in = cnn_out_flat.view(batch_size, seq_len, self.cnn_output_dim)
         lstm_in = torch.cat((lstm_in, age_emb), dim=-1)
 

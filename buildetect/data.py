@@ -3,7 +3,7 @@ import os
 from collections.abc import Callable
 from functools import cached_property, lru_cache
 from pathlib import Path
-from typing import TypeAlias, TypedDict, TypeVar
+from typing import TypeAlias, TypedDict, TypeVar, cast
 from zipfile import ZipFile
 
 import pandas as pd
@@ -14,10 +14,12 @@ from sklearn.utils.validation import check_is_fitted
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms as T
+from torchvision.transforms.functional import normalize
 
 from buildetect import BASE_DIR
 from buildetect.preprocess import (
     BuildingMetadataTransformer,
+    add_polygon_mask_to_img,
     get_or_create_building_metadata,
     get_or_create_image_metadata,
 )
@@ -28,11 +30,27 @@ ImgTransformer: TypeAlias = Callable[[Image.Image], torch.Tensor]
 
 DEFAULT_DATASET_DIR = BASE_DIR / Path("dataset")
 DEFAULT_BUILDING_TRANSFORMER = BuildingMetadataTransformer()
+
+
+class DynamicNormalize(T.Normalize):
+    def forward(self, tensor: torch.Tensor) -> torch.Tensor:
+        channels = tensor.shape[0]
+
+        return normalize(
+            tensor,
+            mean=self.mean[:channels],
+            std=self.std[:channels],
+            inplace=self.inplace,
+        )
+
+
 RESNET_TRANSFORM: ImgTransformer = T.Compose(
     [
         T.Resize((224, 224)),
         T.ToTensor(),
-        T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        DynamicNormalize(
+            mean=[0.485, 0.456, 0.406, 0.5], std=[0.229, 0.224, 0.225, 0.5]
+        ),
     ]
 )
 
@@ -102,15 +120,17 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
         dataset_dir: Path = DEFAULT_DATASET_DIR,
         img_transformer: ImgTransformer = RESNET_TRANSFORM,
         building_transformer: BuildingMetadataTransformer = DEFAULT_BUILDING_TRANSFORMER,
+        add_polygon_mask: bool = True,
         buffer_size: int = 4,
         load_imgs_via_zip: bool = False,
     ):
         self.dataset_dir = dataset_dir
-        self.buffer_size = buffer_size
         self.img_transformer = img_transformer
         self.building_transformer = building_transformer
         self.image_metadata = image_metadata
         self.building_metadata = building_metadata
+        self.buffer_size = buffer_size
+        self.add_polygon_mask = add_polygon_mask
 
         try:
             check_is_fitted(self.building_transformer)
@@ -135,6 +155,7 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
         img_transformer: ImgTransformer = RESNET_TRANSFORM,
         building_transformer: BuildingMetadataTransformer = DEFAULT_BUILDING_TRANSFORMER,
         buffer_size: int = 4,
+        add_polygon_mask: bool = True,
         load_imgs_via_zip: bool = False,
     ):
         return cls(
@@ -145,9 +166,10 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
             building_metadata=get_or_create_building_metadata(
                 dataset_dir=dataset_dir, path=building_metadata_path
             ),
-            buffer_size=buffer_size,
             img_transformer=img_transformer,
             building_transformer=building_transformer,
+            buffer_size=buffer_size,
+            add_polygon_mask=add_polygon_mask,
             load_imgs_via_zip=load_imgs_via_zip,
         )
 
@@ -194,18 +216,22 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
         return len(self.image_metadata)
 
     def __getitem__(self, idx: int) -> BuildingImageData:
-        entry = self.image_metadata.iloc[idx]
-        img = self.get_image(idx)
-        img = self.img_transformer(img)
-
-        assert entry.name and isinstance(entry.name, tuple)
-        building_id, date = entry.name
-        filename = entry["filename"]
-
-        metadata_row = self.image_metadata.loc[(building_id, date), :]
+        metadata_row = self.image_metadata.iloc[idx]
         assert isinstance(metadata_row, pd.Series)
 
-        building_metadata_row: pd.Series = self.building_metadata.loc[building_id]
+        img = self.get_image(idx)
+        if self.add_polygon_mask:
+            img = add_polygon_mask_to_img(img, metadata_row["polygon"])
+
+        img = self.img_transformer(img)
+
+        assert metadata_row.name and isinstance(metadata_row.name, tuple)
+        building_id, date = cast(tuple[str, str], metadata_row.name)
+        filename = metadata_row["filename"]
+
+        # TODO: this part should be cached as it doesn't change per image
+        building_metadata_row = cast(pd.Series, self.building_metadata.loc[building_id])
+        # transformer expects a dataframe, not a single row
         building_metadata = building_metadata_row.to_frame().T
         building_metadata_tensor = torch.tensor(
             self.building_transformer.transform(building_metadata),
