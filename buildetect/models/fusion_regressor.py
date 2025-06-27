@@ -26,14 +26,12 @@ class FusionRegressor(nn.Module):
         self.img_feature_model = img_feature_model
         self.meta_model = meta_model
 
-        input_dim = img_feature_model.lstm_output_dim + meta_model.output_dim
-
         layers: list[nn.Module] = []
 
-        def add_layer(in_features: int, out_features: int):
+        def add_layer(layer_cls: type[nn.Linear], *, out_features: int, **kwargs):
             layers.extend(
                 [
-                    nn.Linear(in_features=in_features, out_features=out_features),
+                    layer_cls(out_features=out_features, **kwargs),
                     nn.LayerNorm(out_features),
                     nn.ReLU(),
                     nn.Dropout(dropout),
@@ -41,10 +39,14 @@ class FusionRegressor(nn.Module):
             )
 
         for i, hidden_dim in enumerate(hidden_dims):
-            add_layer(
-                in_features=input_dim if i == 0 else hidden_dims[i - 1],
-                out_features=hidden_dim,
-            )
+            if i == 0:
+                add_layer(nn.LazyLinear, out_features=hidden_dim)
+            else:
+                add_layer(
+                    nn.Linear,
+                    in_features=hidden_dims[i - 1],
+                    out_features=hidden_dim,
+                )
 
         layers.append(nn.Linear(in_features=hidden_dims[-1], out_features=1))
 
