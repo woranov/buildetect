@@ -1,6 +1,7 @@
 import functools
 import logging
 from pathlib import Path
+from typing import TypeAlias, overload
 
 import numpy as np
 import pandas as pd
@@ -109,7 +110,7 @@ METADATA_COLS = [
 # fmt: on
 
 
-def parse_date(filename: str) -> str:
+def parse_date_str(filename: str) -> str:
     _, date = filename.split("_")
     date, _, _ = date.rpartition(".")
 
@@ -117,6 +118,16 @@ def parse_date(filename: str) -> str:
         date = "-".join(date.split(".")[::-1])
 
     return date
+
+
+def to_date(date_str: str, replacement: str = "07-02") -> pd.Timestamp:
+    if date_str.endswith("-00-00"):
+        return pd.to_datetime(date_str.replace("-00-00", f"-{replacement}"))
+    
+    if date_str.endswith("-00"):  # just the day missing
+        return pd.to_datetime(date_str[:-2] + "01")
+    
+    return pd.to_datetime(date_str)
 
 
 def _get_image_metadata(
@@ -135,7 +146,7 @@ def _get_image_metadata(
     imgs_data = []
 
     for img_path in (images_dir / "0").glob("**/*.png"):
-        date = parse_date(img_path.name)
+        date = parse_date_str(img_path.name)
         building_id = img_path.parent.name
 
         imgs_data.append(
@@ -179,20 +190,26 @@ def _get_image_metadata(
     return imgs_df
 
 
+FloatOrArray: TypeAlias = float | NDArray[np.floating] | torch.Tensor
+
+
 class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
     def __init__(
         self,
         column_transformer: ColumnTransformer | None = None,
         construction_year_column: str = "construction_year",
-        norm_ref_years: tuple[int, int] = (1900, 2050)
+        norm_year_min: int = 1900,
+        norm_year_max: int = 2050,
     ):
-        self._construction_year_column = construction_year_column
-        self._norm_ref_years = norm_ref_years
+        self.construction_year_column = construction_year_column
+        self.norm_year_min = norm_year_min
+        self.norm_year_max = norm_year_max
 
         if column_transformer is not None:
-            self.column_transformer_ = column_transformer
+            self.column_transformer = column_transformer
         else:
-            self.column_transformer_ = ColumnTransformer(
+            # TODO: dimension reduction to prevent overfitting?
+            self.column_transformer = ColumnTransformer(
                 transformers=[
                     (
                         "num",
@@ -226,64 +243,66 @@ class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
 
         X_processed = self._preprocess_data(X)
 
-        self.column_transformer_.fit(X_processed, y)
+        self.column_transformer.fit(X_processed, y)
         return self
 
-    def scale_construction_year(self, year: float | np.ndarray) -> np.ndarray:
+    @overload
+    def scale_year(self, year: float) -> float: ...
+    @overload
+    def scale_year(self, year: NDArray[np.floating]) -> NDArray[np.floating]: ...
+    @overload
+    def scale_year(self, year: torch.Tensor) -> torch.Tensor: ...
+    def scale_year(self, year: FloatOrArray) -> FloatOrArray:
         check_is_fitted(self)
 
-        if not isinstance(year, np.ndarray):
-            year = np.array([[year]])
-        elif year.ndim == 1:
-            year = year.reshape(-1, 1)
+        return (year - self.norm_year_min) / (self.norm_year_max - self.norm_year_min)
 
-        return (
-            year - self._norm_ref_years[0]
-        ) / (self._norm_ref_years[1] - self._norm_ref_years[0])
-
-    def inverse_scale_construction_year(self, year: float | np.ndarray) -> np.ndarray:
+    @overload
+    def inverse_scale_year(self, year: float) -> float: ...
+    @overload
+    def inverse_scale_year(
+        self, year: NDArray[np.floating]
+    ) -> NDArray[np.floating]: ...
+    @overload
+    def inverse_scale_year(self, year: torch.Tensor) -> torch.Tensor: ...
+    def inverse_scale_year(self, year: FloatOrArray) -> FloatOrArray:
         check_is_fitted(self)
 
-        if not isinstance(year, np.ndarray):
-            year = np.array([[year]])
-        elif year.ndim == 1:
-            year = year.reshape(-1, 1)
+        return (year * (self.norm_year_max - self.norm_year_min)) + self.norm_year_min
 
-        return (
-            year * (self._norm_ref_years[1] - self._norm_ref_years[0])
-        ) + self._norm_ref_years[0]
-
-    def scale_building_age(self, age: float | np.ndarray) -> np.ndarray:
+    @overload
+    def scale_age(self, age: float) -> float: ...
+    @overload
+    def scale_age(self, age: NDArray[np.floating]) -> NDArray[np.floating]: ...
+    @overload
+    def scale_age(self, age: torch.Tensor) -> torch.Tensor: ...
+    def scale_age(self, age: FloatOrArray) -> FloatOrArray:
         check_is_fitted(self)
 
-        if not isinstance(age, np.ndarray):
-            age = np.array([[age]])
-        elif age.ndim == 1:
-            age = age.reshape(-1, 1)
+        construction_year = self.norm_year_max - age
 
-        construction_year = self._norm_ref_years[1] - age
+        return self.scale_year(construction_year)
 
-        return self.scale_construction_year(construction_year)
-
-
-    def inverse_scale_building_age(self, age_norm: float | np.ndarray) -> np.ndarray:
+    @overload
+    def inverse_scale_age(self, age_norm: float) -> float: ...
+    @overload
+    def inverse_scale_age(
+        self, age_norm: NDArray[np.floating]
+    ) -> NDArray[np.floating]: ...
+    @overload
+    def inverse_scale_age(self, age_norm: torch.Tensor) -> torch.Tensor: ...
+    def inverse_scale_age(self, age_norm: FloatOrArray) -> FloatOrArray:
         check_is_fitted(self)
 
-        if not isinstance(age_norm, np.ndarray):
-            age_norm = np.array([[age_norm]])
-        elif age_norm.ndim == 1:
-            age_norm = age_norm.reshape(-1, 1)
-
-        construction_year = self.inverse_scale_construction_year(age_norm)
-        return self._norm_ref_years[1] - construction_year
-
+        construction_year = self.inverse_scale_year(age_norm)
+        return self.norm_year_max - construction_year
 
     def transform(self, X: pd.DataFrame) -> np.ndarray:  # type: ignore
         check_is_fitted(self)
 
         X_processed = self._preprocess_data(X)
 
-        out = self.column_transformer_.transform(X_processed)
+        out = self.column_transformer.transform(X_processed)
         assert not isinstance(out, scipy.sparse.spmatrix)
 
         return out
@@ -298,7 +317,7 @@ class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
 
     def __sklearn_is_fitted__(self) -> bool:
         try:
-            check_is_fitted(self.column_transformer_)
+            check_is_fitted(self.column_transformer)
             return True
         except NotFittedError:
             return False

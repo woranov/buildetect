@@ -22,6 +22,7 @@ from buildetect.preprocess import (
     add_polygon_mask_to_img,
     get_or_create_building_metadata,
     get_or_create_image_metadata,
+    to_date,
 )
 
 DataT = TypeVar("DataT")
@@ -60,6 +61,7 @@ class BuildingImageData(TypedDict):
     building_id: str
     date: str
     is_constructed: bool
+    img_age: float
     img_age_norm: float
     building_age: float
     building_age_norm: float
@@ -75,6 +77,8 @@ class BuildingImageSequenceBatch(TypedDict):
     image: torch.Tensor
     building_id: list[str]
     date: list[list[str]]
+    buffer_size: list[int]
+    filename: list[list[str]]
     is_constructed: torch.Tensor
     img_age_norm: torch.Tensor
     building_age: torch.Tensor
@@ -82,8 +86,6 @@ class BuildingImageSequenceBatch(TypedDict):
     construction_year: torch.Tensor
     construction_year_norm: torch.Tensor
     polygon: list[str]
-    buffer_size: list[int]
-    filename: list[list[str]]
     building_metadata: torch.Tensor
     lengths: torch.Tensor
 
@@ -238,33 +240,29 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
             dtype=torch.float32,
         )
 
-        construction_year_date = pd.to_datetime(
-            f"{metadata_row['construction_year']}-07-02"
-        )
+        construction_year_date = pd.to_datetime(f"{metadata_row['construction_year']}-07-02")
+        img_date = to_date(date)
 
-        dt_date = pd.to_datetime(date.replace("00-00", "07-02"))
         if metadata_row["is_constructed"]:
-            building_age = (dt_date - construction_year_date).days / 365.25
+            building_age = (img_date - construction_year_date).days / 365.25
         else:
             building_age = 0
 
-        # assume min constr. year of 1900 + account for up until 2050
-
         building_age_norm = (
-            self.building_transformer.scale_building_age(building_age).item()
+            self.building_transformer.scale_age(building_age)
             if building_age > 0
             else 0.0
         )
 
-        img_age_norm = self.building_transformer.scale_building_age(
-            (dt_date - construction_year_date).days / 365.25
-        ).item()
+        img_age = (
+            img_date.year + (img_date - img_date.replace(day=1, month=1)).days / 365.25
+        )
+        img_age_norm = self.building_transformer.scale_year(img_age)
 
         construction_year_norm = (
-            self.building_transformer.scale_construction_year(
-                metadata_row["construction_year"]
-            ).item()
-            if metadata_row["construction_year"] > 1900
+            self.building_transformer.scale_year(metadata_row["construction_year"])
+            if metadata_row["construction_year"]
+            > self.building_transformer.norm_year_min
             else 0.0
         )
 
@@ -273,6 +271,7 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
             "building_id": building_id,
             "date": str(date),
             "is_constructed": metadata_row["is_constructed"],
+            "img_age": img_age,
             "img_age_norm": img_age_norm,
             "building_age": building_age,
             "building_age_norm": building_age_norm,
@@ -448,12 +447,8 @@ def collate_building_series(
         "img_age_norm": padded_img_age_norm,  # (batch_size, max_series_len)
         "date": dates_batch,
         "building_id": building_ids_batch,
-        "building_age": torch.tensor(
-            building_age_batch, dtype=torch.float32
-        ),
-        "building_age_norm": torch.tensor(
-            building_age_norm_batch, dtype=torch.float32
-        ),
+        "building_age": torch.tensor(building_age_batch, dtype=torch.float32),
+        "building_age_norm": torch.tensor(building_age_norm_batch, dtype=torch.float32),
         "construction_year": torch.tensor(construction_year_batch, dtype=torch.int32),
         "construction_year_norm": torch.tensor(
             construction_year_norm_batch, dtype=torch.float32

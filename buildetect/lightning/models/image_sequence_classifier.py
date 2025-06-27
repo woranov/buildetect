@@ -108,10 +108,11 @@ class LightningImageSequenceClassifier(L.LightningModule):
         self, batch: BuildingImageSequenceBatch, batch_idx: int, stage: str
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         images = batch["image"]
+        img_ages = batch["img_age_norm"]
         targets = batch["is_constructed"].float()
         lengths = batch["lengths"]
 
-        outputs = self.forward(images, lengths)
+        outputs = self.forward(images, img_ages, lengths)
         outputs = outputs.squeeze(-1)  # [batch_size, seq_len]
 
         lengths_cpu = lengths.cpu()
