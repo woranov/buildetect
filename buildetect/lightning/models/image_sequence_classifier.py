@@ -56,7 +56,7 @@ class LightningImageSequenceClassifier(L.LightningModule):
             nn.Linear(self.feature_model.lstm_output_dim, 1),
         )
 
-        self.loss = nn.BCEWithLogitsLoss()
+        self.loss = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(1.0))
 
         self._init_metrics()
 
@@ -97,10 +97,10 @@ class LightningImageSequenceClassifier(L.LightningModule):
         assert isinstance(dataloader.dataset, BuildingImageSequenceDataset)
 
         loss_pos_weight = get_loss_pos_weight(dataloader.dataset.image_metadata)
-        self.loss = nn.BCEWithLogitsLoss(pos_weight=loss_pos_weight)
+        self.loss.pos_weight = loss_pos_weight
 
-    def forward(self, img_batch: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-        lstm_out, _ = self.feature_model(img_batch, lengths)
+    def forward(self, img_batch: torch.Tensor, img_age_batch: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+        lstm_out, _ = self.feature_model(img_batch, img_age_batch, lengths)
         logits = self.classifier(lstm_out)
         return logits
 
@@ -253,6 +253,7 @@ def cli():
     return LightningCLI(
         LightningImageSequenceClassifier,
         BuildingDataModule,
+        trainer_defaults={"max_epochs": 10},
         # subclass_mode_model=True,
         seed_everything_default=42,
         # run=False,
