@@ -58,6 +58,7 @@ RESNET_TRANSFORM: ImgTransformer = T.Compose(
 
 class BuildingImageData(TypedDict):
     image: torch.Tensor
+    image_size: tuple[int, int]
     building_id: str
     date: str
     is_constructed: bool
@@ -222,6 +223,8 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
         assert isinstance(metadata_row, pd.Series)
 
         img = self.get_image(idx)
+        img_size = img.size
+
         if self.add_polygon_mask:
             img = add_polygon_mask_to_img(img, metadata_row["polygon"])
 
@@ -268,6 +271,7 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
 
         return {
             "image": img,
+            "image_size": img_size,
             "building_id": building_id,
             "date": str(date),
             "is_constructed": metadata_row["is_constructed"],
@@ -318,6 +322,11 @@ class BuildingImageSequenceDataset(Dataset[list[BuildingImageData]]):
     @classmethod
     def from_image_dataset(cls, dataset: BuildingImageDataset):
         return cls(image_dataset=dataset, image_metadata=dataset.image_metadata)
+
+    def get_building_data(self, building_id: str) -> list[BuildingImageData]:
+        idx = self._building_ids.index(building_id)
+
+        return self[idx]
 
     def __len__(self) -> int:
         return len(self._building_ids)

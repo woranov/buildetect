@@ -138,8 +138,11 @@ class ImageFeatureExtractor(nn.Module):
             cnn_trainable_layers = len(list(self.cnn.children()))
 
         if cnn_trainable_layers:
-            # unfreeze the last `cnn_trainable_layers` blocks
-            target_params = list(self.cnn.children())[-cnn_trainable_layers:]
+            all_children = list(self.cnn.children())
+            # remove avgpool and fc (last 2)
+            feature_layers = all_children[:-2]
+            target_params = feature_layers[-cnn_trainable_layers:]
+            
             for layer in target_params:
                 for param in layer.parameters():
                     param.requires_grad = True

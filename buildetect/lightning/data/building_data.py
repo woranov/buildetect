@@ -23,10 +23,12 @@ from buildetect.preprocess import (
 class BuildingDataModule(L.LightningDataModule):
     def __init__(
         self,
-        dataset_dir: PathLike[str] = DEFAULT_DATASET_DIR,
-        building_metadata_path: PathLike[str] | None = None,
-        image_metadata_path: PathLike[str] | None = None,
+        dataset_dir: str = str(DEFAULT_DATASET_DIR),
+        building_metadata_path: str | None = None,
+        image_metadata_path: str | None = None,
+        building_ids_path: str | None = None,
         buffer_size: int = 4,
+        add_polygon_mask: bool = True,
         batch_size: int = 16,
         num_workers: int = 4,
         load_imgs_via_zip: bool = False,
@@ -41,7 +43,11 @@ class BuildingDataModule(L.LightningDataModule):
         self.image_metadata_path = (
             Path(image_metadata_path) if image_metadata_path else None
         )
+        self.building_ids_path = (
+            Path(building_ids_path) if building_ids_path else None
+        )
         self.buffer_size = buffer_size
+        self.add_polygon_mask = add_polygon_mask
         self.image_transformer = RESNET_TRANSFORM
         self.building_transformer = BuildingMetadataTransformer()
         self.batch_size = batch_size
@@ -57,6 +63,11 @@ class BuildingDataModule(L.LightningDataModule):
         building_df = get_or_create_building_metadata(
             self.dataset_dir, path=self.building_metadata_path
         )
+        if self.building_ids_path:
+            building_ids = Path(self.building_ids_path).read_text().splitlines()
+            building_df = building_df.loc[building_ids]
+            print(f"filtered building_df: {len(building_df)=}")
+
         image_df = get_or_create_image_metadata(
             self.dataset_dir, path=self.image_metadata_path
         )
@@ -77,6 +88,7 @@ class BuildingDataModule(L.LightningDataModule):
                 img_transformer=self.image_transformer,
                 building_transformer=self.building_transformer,
                 buffer_size=self.buffer_size,
+                add_polygon_mask=self.add_polygon_mask,
                 load_imgs_via_zip=self.load_imgs_via_zip,
             )
             return BuildingImageSequenceDataset.from_image_dataset(img_ds)

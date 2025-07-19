@@ -13,9 +13,10 @@ from PIL import Image
 from shapely import MultiPolygon, Polygon, wkt
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer, make_column_selector
+from sklearn.decomposition import PCA
 from sklearn.exceptions import NotFittedError
 from sklearn.impute import SimpleImputer
-from sklearn.pipeline import make_pipeline
+from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.utils.validation import check_is_fitted
 
@@ -60,52 +61,52 @@ METADATA_COLS = [
     "attribute_30",
     "attribute_31",
 
-    "attribute_35",
+    # "attribute_35",
 
-    "attribute_41",
-    "attribute_42",
+    # "attribute_41",
+    # "attribute_42",
 
-    "attribute_67",
+    # "attribute_67",
 
-    "attribute_71",
+    # "attribute_71",
 
-    "attribute_72",
-    "attribute_73",
+    # "attribute_72",
+    # "attribute_73",
 
-    "attribute_74",
-    "attribute_75",
+    # "attribute_74",
+    # "attribute_75",
 
     "attribute_76",
     "attribute_77",
 
-    "attribute_78",
-    "attribute_79",
+    # "attribute_78",
+    # "attribute_79",
 
-    "attribute_92",
-    "attribute_93",
+    # "attribute_92",
+    # "attribute_93",
 
-    "attribute_96",
-    "attribute_97",
+    # "attribute_96",
+    # "attribute_97",
 
-    "attribute_107",
+    # "attribute_107",
 
-    "attribute_115",
+    # "attribute_115",
 
-    "attribute_117",
+    # "attribute_117",
 
     "attribute_156",
     # "attribute_157",
     "attribute_158",
     "attribute_159",
 
-    "attribute_160",
-    "attribute_163",
+    # "attribute_160",
+    # "attribute_163",
 
-    "attribute_165",
-    "attribute_166",
+    # "attribute_165",
+    # "attribute_166",
 
-    "attribute_168",
-    "attribute_169",
+    # "attribute_168",
+    # "attribute_169",
 ]
 # fmt: on
 
@@ -123,10 +124,10 @@ def parse_date_str(filename: str) -> str:
 def to_date(date_str: str, replacement: str = "07-02") -> pd.Timestamp:
     if date_str.endswith("-00-00"):
         return pd.to_datetime(date_str.replace("-00-00", f"-{replacement}"))
-    
+
     if date_str.endswith("-00"):  # just the day missing
         return pd.to_datetime(date_str[:-2] + "01")
-    
+
     return pd.to_datetime(date_str)
 
 
@@ -134,8 +135,6 @@ def _get_image_metadata(
     building_data_path: Path = DEFAULT_DATASET_DIR / "dataset.csv",
     images_dir: Path = DEFAULT_DATASET_DIR / "images",
 ) -> pd.DataFrame:
-    # TODO: include polygon data
-
     building_df = pd.read_csv(building_data_path).rename(
         columns={
             "site_id": "building_id",
@@ -196,7 +195,7 @@ FloatOrArray: TypeAlias = float | NDArray[np.floating] | torch.Tensor
 class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
     def __init__(
         self,
-        column_transformer: ColumnTransformer | None = None,
+        transformer: TransformerMixin | None = None,
         construction_year_column: str = "construction_year",
         norm_year_min: int = 1900,
         norm_year_max: int = 2050,
@@ -205,36 +204,46 @@ class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
         self.norm_year_min = norm_year_min
         self.norm_year_max = norm_year_max
 
-        if column_transformer is not None:
-            self.column_transformer = column_transformer
+        self.transformer: TransformerMixin
+
+        if transformer is not None:
+            self.transformer = transformer
         else:
             # TODO: dimension reduction to prevent overfitting?
-            self.column_transformer = ColumnTransformer(
-                transformers=[
+            self.transformer = Pipeline(
+                [
                     (
-                        "num",
-                        make_pipeline(
-                            SimpleImputer(strategy="mean"),
-                            StandardScaler(),
+                        "col_transforms",
+                        ColumnTransformer(
+                            transformers=[
+                                (
+                                    "num",
+                                    make_pipeline(
+                                        SimpleImputer(strategy="mean"),
+                                        StandardScaler(),
+                                    ),
+                                    make_column_selector(dtype_include=np.number),  # type: ignore
+                                ),
+                                (
+                                    "cat",
+                                    make_pipeline(
+                                        SimpleImputer(strategy="most_frequent"),
+                                        OneHotEncoder(handle_unknown="ignore"),
+                                    ),
+                                    make_column_selector(dtype_include=object),  # type: ignore
+                                ),
+                                (
+                                    "bool",
+                                    "passthrough",
+                                    make_column_selector(dtype_include=np.bool_),  # type: ignore
+                                ),
+                            ],
+                            remainder="passthrough",
+                            sparse_threshold=0,
                         ),
-                        make_column_selector(dtype_include=np.number),  # type: ignore
                     ),
-                    (
-                        "cat",
-                        make_pipeline(
-                            SimpleImputer(strategy="most_frequent"),
-                            OneHotEncoder(handle_unknown="ignore"),
-                        ),
-                        make_column_selector(dtype_include=object),  # type: ignore
-                    ),
-                    (
-                        "bool",
-                        "passthrough",
-                        make_column_selector(dtype_include=np.bool_),  # type: ignore
-                    ),
-                ],
-                remainder="passthrough",
-                sparse_threshold=0,
+                    ("reduce_dim", PCA(n_components=0.95)),
+                ]
             )
 
     def fit(self, X: pd.DataFrame, y=None):  # type: ignore
@@ -243,7 +252,7 @@ class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
 
         X_processed = self._preprocess_data(X)
 
-        self.column_transformer.fit(X_processed, y)
+        self.transformer.fit(X_processed, y) # type: ignore
         return self
 
     @overload
@@ -302,7 +311,7 @@ class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
 
         X_processed = self._preprocess_data(X)
 
-        out = self.column_transformer.transform(X_processed)
+        out = self.transformer.transform(X_processed) # type: ignore
         assert not isinstance(out, scipy.sparse.spmatrix)
 
         return out
@@ -317,7 +326,7 @@ class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
 
     def __sklearn_is_fitted__(self) -> bool:
         try:
-            check_is_fitted(self.column_transformer)
+            check_is_fitted(self.transformer) # type: ignore
             return True
         except NotFittedError:
             return False
@@ -449,9 +458,7 @@ def add_polygon_mask_to_img(
         polygons = [geom]
 
     for poly in polygons:
-        exterior_coords = np.array(
-            [to_pixel(x, y) for x, y in poly.exterior.coords]
-        )
+        exterior_coords = np.array([to_pixel(x, y) for x, y in poly.exterior.coords])
         exterior_path = GeoPath(exterior_coords)
 
         exterior_mask = exterior_path.contains_points(points).reshape(

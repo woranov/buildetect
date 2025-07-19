@@ -7,14 +7,18 @@ requires-python = ">=3.11"
 dependencies = [
     "jsonargparse[signatures]>=4.40.0",
     "jupyterlab>=4.4.1",
+    "label-studio-sdk>=1.0.18",
     "matplotlib>=3.10.1",
     "numpy>=2.2.5",
     "pandas>=2.2.3",
     "pillow>=11.2.1",
     "plotly>=6.0.1",
     "pyarrow>=20.0.0",
+    "python-dotenv>=1.1.1",
     "scikit-learn>=1.7.0",
     "shapely>=2.1.0",
+    "tensorboard>=2.19.0",
+    "tensorboardx>=2.6.4",
     "tqdm>=4.67.1",
 ]
 

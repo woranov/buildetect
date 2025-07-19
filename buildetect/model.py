@@ -171,7 +171,7 @@ class ImageSequenceFeatures(nn.Module):
             dropout=0,  # old default for compatibility
             **checkpoint["config"],
         )
-        model.load_state_dict(checkpoint["state_dict"])
+        model.load_state_dict(checkpoint["state_dict"], strict=False)
         return model
 
 
@@ -208,13 +208,16 @@ class ImageSequenceClassifier(nn.Module):
     def from_saved(
         cls,
         save_path: PathLike[str],
-        feature_model: ImageSequenceFeatures,
+        feature_model: ImageSequenceFeatures | None = None,
         map_location: str | torch.device | None = None,
     ) -> Self:
         checkpoint = torch.load(save_path, map_location=map_location)
 
-        model = cls(feature_model=feature_model, **checkpoint["config"])
-        model.load_state_dict(checkpoint["state_dict"])
+        if feature_model is None:
+            feature_model = ImageSequenceFeatures.from_saved(save_path)
+
+        model = cls(feature_model=feature_model)
+        model.load_state_dict(checkpoint["state_dict"], strict=False)
         return model
 
 

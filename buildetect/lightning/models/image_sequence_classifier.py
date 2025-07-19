@@ -3,16 +3,14 @@ import logging
 import lightning as L
 import pandas as pd
 import torch
-import torchmetrics
 from lightning.pytorch.cli import LightningCLI
 from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence
 
 from buildetect.data import BuildingImageSequenceBatch, BuildingImageSequenceDataset
+from buildetect.evaluation.classification_metrics import BuildingEvaluationMetrics
 from buildetect.lightning.data.building_data import BuildingDataModule
-from buildetect.models.image_feature_extractor import (
-    ImageFeatureExtractor,
-)
+from buildetect.models.image_feature_extractor import ImageFeatureExtractor
 
 logger = logging.getLogger(__name__)
 
@@ -38,14 +36,12 @@ class LightningImageSequenceClassifier(L.LightningModule):
         feature_model: ImageFeatureExtractor | None = None,
         lr: float = 1e-4,
         weight_decay: float = 1e-5,
-        log_every_n_steps: int = 20,
     ):
         super().__init__()
         self.save_hyperparameters()
 
         self.lr = lr
         self.weight_decay = weight_decay
-        self.log_every_n_steps = log_every_n_steps
 
         self.feature_model = (
             ImageFeatureExtractor() if feature_model is None else feature_model
@@ -57,38 +53,14 @@ class LightningImageSequenceClassifier(L.LightningModule):
         )
 
         self.loss = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(1.0))
+        self.update_metrics_every = 10
 
         self._init_metrics()
 
     def _init_metrics(self):
-        metric_kwargs = {"task": "binary", "num_classes": 2}
-
-        self.train_accuracy = torchmetrics.Accuracy(**metric_kwargs)
-        self.train_balanced_accuracy = torchmetrics.Accuracy(
-            **metric_kwargs, average="macro"
-        )
-        self.train_precision = torchmetrics.Precision(**metric_kwargs)
-        self.train_recall = torchmetrics.Recall(**metric_kwargs)
-        self.train_f1 = torchmetrics.F1Score(**metric_kwargs)
-        self.train_mcc = torchmetrics.MatthewsCorrCoef(**metric_kwargs)
-
-        self.val_accuracy = torchmetrics.Accuracy(**metric_kwargs)
-        self.val_balanced_accuracy = torchmetrics.Accuracy(
-            **metric_kwargs, average="macro"
-        )
-        self.val_precision = torchmetrics.Precision(**metric_kwargs)
-        self.val_recall = torchmetrics.Recall(**metric_kwargs)
-        self.val_f1 = torchmetrics.F1Score(**metric_kwargs)
-        self.val_mcc = torchmetrics.MatthewsCorrCoef(**metric_kwargs)
-
-        self.test_accuracy = torchmetrics.Accuracy(**metric_kwargs)
-        self.test_balanced_accuracy = torchmetrics.Accuracy(
-            **metric_kwargs, average="macro"
-        )
-        self.test_precision = torchmetrics.Precision(**metric_kwargs)
-        self.test_recall = torchmetrics.Recall(**metric_kwargs)
-        self.test_f1 = torchmetrics.F1Score(**metric_kwargs)
-        self.test_mcc = torchmetrics.MatthewsCorrCoef(**metric_kwargs)
+        self.train_metrics = BuildingEvaluationMetrics(include_standard_metrics=True)
+        self.val_metrics = BuildingEvaluationMetrics(include_standard_metrics=True)
+        self.test_metrics = BuildingEvaluationMetrics(include_standard_metrics=True)
 
     def on_train_start(self) -> None:
         dataloader = self.trainer.train_dataloader
@@ -99,7 +71,12 @@ class LightningImageSequenceClassifier(L.LightningModule):
         loss_pos_weight = get_loss_pos_weight(dataloader.dataset.image_metadata)
         self.loss.pos_weight = loss_pos_weight
 
-    def forward(self, img_batch: torch.Tensor, img_age_batch: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        img_batch: torch.Tensor,
+        img_age_batch: torch.Tensor,
+        lengths: torch.Tensor,
+    ) -> torch.Tensor:
         lstm_out, _ = self.feature_model(img_batch, img_age_batch, lengths)
         logits = self.classifier(lstm_out)
         return logits
@@ -130,30 +107,18 @@ class LightningImageSequenceClassifier(L.LightningModule):
 
         loss = self.loss(masked_outputs, masked_targets)
 
-        preds = (torch.sigmoid(masked_outputs) > 0.5).int()
-        targets_int = masked_targets.int()
+        output_probs = torch.sigmoid(masked_outputs)
 
         if stage == "train":
-            self.train_accuracy(preds, targets_int)
-            self.train_balanced_accuracy(preds, targets_int)
-            self.train_precision(preds, targets_int)
-            self.train_recall(preds, targets_int)
-            self.train_f1(preds, targets_int)
-            self.train_mcc(preds, targets_int)
+            if batch_idx % self.update_metrics_every == 0:
+                self.train_metrics.update(batch, output_probs)
         elif stage == "val":
-            self.val_accuracy(preds, targets_int)
-            self.val_balanced_accuracy(preds, targets_int)
-            self.val_precision(preds, targets_int)
-            self.val_recall(preds, targets_int)
-            self.val_f1(preds, targets_int)
-            self.val_mcc(preds, targets_int)
+            self.val_metrics.update(batch, output_probs)
         elif stage == "test":
-            self.test_accuracy(preds, targets_int)
-            self.test_balanced_accuracy(preds, targets_int)
-            self.test_precision(preds, targets_int)
-            self.test_recall(preds, targets_int)
-            self.test_f1(preds, targets_int)
-            self.test_mcc(preds, targets_int)
+            self.test_metrics.update(batch, output_probs)
+
+        preds = (torch.sigmoid(masked_outputs) > 0.5).int()
+        targets_int = masked_targets.int()
 
         return loss, preds, targets_int
 
@@ -161,84 +126,69 @@ class LightningImageSequenceClassifier(L.LightningModule):
         self, batch: BuildingImageSequenceBatch, batch_idx: int
     ) -> torch.Tensor:
         loss, preds, targets = self._shared_step(batch, batch_idx, "train")
-        self.log("train_loss", loss, on_step=True, on_epoch=True, prog_bar=True)
+        self.log(
+            "train_loss",
+            loss,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=True,
+            batch_size=batch["image"].shape[0],
+        )
         return loss
 
     def validation_step(
         self, batch: BuildingImageSequenceBatch, batch_idx: int
     ) -> torch.Tensor:
         loss, preds, targets = self._shared_step(batch, batch_idx, "val")
-        self.log("val_loss", loss, on_step=False, on_epoch=True, prog_bar=True)
+        self.log(
+            "val_loss",
+            loss,
+            on_step=False,
+            on_epoch=True,
+            prog_bar=True,
+            batch_size=batch["image"].shape[0],
+        )
         return loss
 
     def test_step(
         self, batch: BuildingImageSequenceBatch, batch_idx: int
     ) -> torch.Tensor:
         loss, preds, targets = self._shared_step(batch, batch_idx, "test")
-        self.log("test_loss", loss, on_step=False, on_epoch=True)
+        self.log(
+            "test_loss",
+            loss,
+            on_step=False,
+            on_epoch=True,
+            batch_size=batch["image"].shape[0],
+        )
         return loss
 
     def on_train_epoch_end(self) -> None:
-        metrics = {
-            "train_accuracy": self.train_accuracy.compute(),
-            "train_balanced_accuracy": self.train_balanced_accuracy.compute(),
-            "train_precision": self.train_precision.compute(),
-            "train_recall": self.train_recall.compute(),
-            "train_f1": self.train_f1.compute(),
-            "train_mcc": self.train_mcc.compute(),
-        }
+        metrics = self.train_metrics.compute()
 
         for name, value in metrics.items():
-            self.log(name, value, on_epoch=True)
+            self.log(f"train_{name}", value, on_epoch=True)
 
-        self.train_accuracy.reset()
-        self.train_balanced_accuracy.reset()
-        self.train_precision.reset()
-        self.train_recall.reset()
-        self.train_f1.reset()
-        self.train_mcc.reset()
+        self.train_metrics.reset()
 
     def on_validation_epoch_end(self) -> None:
-        metrics = {
-            "val_accuracy": self.val_accuracy.compute(),
-            "val_balanced_accuracy": self.val_balanced_accuracy.compute(),
-            "val_precision": self.val_precision.compute(),
-            "val_recall": self.val_recall.compute(),
-            "val_f1": self.val_f1.compute(),
-            "val_mcc": self.val_mcc.compute(),
-        }
+        metrics = self.val_metrics.compute()
 
         for name, value in metrics.items():
-            self.log(
-                name, value, on_epoch=True, prog_bar=(name in ["val_mcc", "val_f1"])
-            )
+            prog_bar = name in ["binary_f1score", "first_construction_index_accuracy"]
+            self.log(f"val_{name}", value, on_epoch=True, prog_bar=prog_bar)
 
-        self.val_accuracy.reset()
-        self.val_balanced_accuracy.reset()
-        self.val_precision.reset()
-        self.val_recall.reset()
-        self.val_f1.reset()
-        self.val_mcc.reset()
+        self.val_metrics.reset()
 
     def on_test_epoch_end(self) -> None:
-        metrics = {
-            "test_accuracy": self.test_accuracy.compute(),
-            "test_balanced_accuracy": self.test_balanced_accuracy.compute(),
-            "test_precision": self.test_precision.compute(),
-            "test_recall": self.test_recall.compute(),
-            "test_f1": self.test_f1.compute(),
-            "test_mcc": self.test_mcc.compute(),
-        }
+        metrics = self.test_metrics.compute()
 
         for name, value in metrics.items():
-            self.log(name, value, on_epoch=True)
+            prog_bar = name in ["binary_f1score", "first_construction_index_accuracy"]
+            self.log(f"test_{name}", value, on_epoch=True, prog_bar=prog_bar)
 
-        self.test_accuracy.reset()
-        self.test_balanced_accuracy.reset()
-        self.test_precision.reset()
-        self.test_recall.reset()
-        self.test_f1.reset()
-        self.test_mcc.reset()
+        # Reset all metrics
+        self.test_metrics.reset()
 
     def configure_optimizers(self):
         optimizer = torch.optim.Adam(
@@ -253,7 +203,10 @@ def cli():
     return LightningCLI(
         LightningImageSequenceClassifier,
         BuildingDataModule,
-        trainer_defaults={"max_epochs": 10},
+        trainer_defaults={
+            "max_epochs": 10,
+            "log_every_n_steps": 5,
+        },
         # subclass_mode_model=True,
         seed_everything_default=42,
         # run=False,
