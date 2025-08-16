@@ -6,7 +6,7 @@ from typing import NamedTuple, Self, TypeAlias, cast
 
 import pandas as pd
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, ConcatDataset
 from tqdm.auto import tqdm
 
 from buildetect.data import (
@@ -18,6 +18,7 @@ from buildetect.data import (
     make_dataloader,
 )
 from buildetect.evaluation.classification_metrics import BuildingEvaluationMetrics
+from buildetect.lightning.data.building_data import BuildingDataModule
 from buildetect.lightning.models.image_sequence_classifier import (
     LightningImageSequenceClassifier,
 )
@@ -275,6 +276,12 @@ def main() -> int:
         help="Whether to load images via zip file",
     )
     parser.add_argument(
+        "--annotations-path",
+        type=str,
+        default=None,
+        help="Path to the annotations CSV file",
+    )
+    parser.add_argument(
         "--no-polygon-mask",
         action="store_true",
         help="Whether the model was trained without a fourth channel"
@@ -296,13 +303,15 @@ def main() -> int:
     args = parser.parse_args()
     print(args)
 
-    dataset = BuildingImageSequenceDataset.from_image_dataset(
-        BuildingImageDataset.load(
-            dataset_dir=args.dataset_dir,
-            add_polygon_mask=not args.no_polygon_mask,
-            load_imgs_via_zip=args.load_imgs_via_zip,
-        )
+    data = BuildingDataModule(
+        dataset_dir=args.dataset_dir,
+        load_imgs_via_zip=args.load_imgs_via_zip,
+        validated_annotations_path=args.annotations_path,
+        add_polygon_mask=not args.no_polygon_mask,
     )
+
+    data.setup()
+    dataset = ConcatDataset([data.train_dataset, data.val_dataset])
 
     # dataset_trimmed = Subset(dataset, range(0, 1000))
     dataset_trimmed = dataset
