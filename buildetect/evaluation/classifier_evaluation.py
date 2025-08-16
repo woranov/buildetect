@@ -1,3 +1,4 @@
+import argparse
 from collections.abc import Iterator
 from pathlib import Path
 from pprint import pprint
@@ -9,6 +10,7 @@ from torch.utils.data import Dataset
 from tqdm.auto import tqdm
 
 from buildetect.data import (
+    DEFAULT_DATASET_DIR,
     BuildingImageData,
     BuildingImageDataset,
     BuildingImageSequenceBatch,
@@ -255,33 +257,75 @@ def evaluate_classifier(
 
 
 def main() -> int:
-    OLD_MODEL = False
+    parser = argparse.ArgumentParser(description="Evaluate image sequence classifier")
+    parser.add_argument(
+        "checkpoint_path",
+        type=str,
+        help="Path to the model checkpoint"
+    )
+    parser.add_argument(
+        "--dataset-dir",
+        type=str,
+        default=DEFAULT_DATASET_DIR,
+        help="Path to the dataset directory (default: ./dataset)",
+    )
+    parser.add_argument(
+        "--load-imgs-via-zip",
+        action="store_true",
+        help="Whether to load images via zip file",
+    )
+    parser.add_argument(
+        "--no-polygon-mask",
+        action="store_true",
+        help="Whether the model was trained without a fourth channel"
+    )
+    parser.add_argument(
+        "--name",
+        type=str,
+        default=None,
+        help="Name of the model for export (default: derived from checkpoint path)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        "-o",
+        type=str,
+        default="./evaluation_results",
+        help="Directory to save evaluation results (default: ./evaluation_results)",
+    )
+
+    args = parser.parse_args()
+    print(args)
 
     dataset = BuildingImageSequenceDataset.from_image_dataset(
-        BuildingImageDataset.load(add_polygon_mask=not OLD_MODEL)
+        BuildingImageDataset.load(
+            dataset_dir=args.dataset_dir,
+            add_polygon_mask=not args.no_polygon_mask,
+            load_imgs_via_zip=args.load_imgs_via_zip,
+        )
     )
 
     # dataset_trimmed = Subset(dataset, range(0, 1000))
     dataset_trimmed = dataset
 
-    if not OLD_MODEL:
-        model = LightningImageSequenceClassifier.load_from_checkpoint(
-            "./lightning_logs/version_74/checkpoints/epoch=8-step=10485.ckpt"
-        )
-        model_name = "image_sequence_classifier_74"
-    else:
-        model = ImageSequenceClassifier.from_saved(
-            Path("./saved_models/cnn_lstm2_best_model.pth")
-        )
-        model_name = "cnn_lstm2_best_model"
+    checkpoint_path = Path(args.checkpoint_path).resolve()
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(f"Checkpoint path {checkpoint_path} does not exist.")
+
+
+    model = LightningImageSequenceClassifier.load_from_checkpoint(checkpoint_path)
+    model_name = args.name or (
+        # .../lightning_logs/version_74/checkpoints/epoch=8-step=10485.ckpt
+        checkpoint_path.parts[-3]
+    )
 
     evaluation = evaluate_classifier(model=model, dataset=dataset_trimmed)
 
     evaluation.export(
-        export_dir=Path("./evaluation_results"),
+        export_dir=Path(args.output_dir),
         model_name=model_name,
     )
 
+    print(f"Evaluation results saved to {args.output_dir}")
     pprint(evaluation.metrics.compute())
 
     return 0

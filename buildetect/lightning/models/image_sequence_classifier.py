@@ -253,5 +253,35 @@ def cli():
     )
 
 
+def export():
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Export the LightningImageSequenceClassifier model to ONNX format."
+    )
+    parser.add_argument("ckpt_path", type=str, help="Path to the checkpoint file.")
+    # parser.add_argument(
+    #     "output_path", type=str, 
+    #     default="model.onnx",
+    #     help="Path to save the exported ONNX model."
+    # )
+
+    args = parser.parse_args()
+
+    checkpoint_path = Path(args.ckpt_path)
+
+    if checkpoint_path.parent.name == "checkpoints":
+        version_dir = checkpoint_path.parent.parent
+        dest = version_dir / "model.onnx"
+    else:
+        dest = checkpoint_path.parent / "model.onnx"
+
+    model = LightningImageSequenceClassifier.load_from_checkpoint(checkpoint_path)
+    model.to_onnx(dest)
+
+    logger.info(f"Model exported to {dest}")
+
+    return 0
+
 if __name__ == "__main__":
     cli()

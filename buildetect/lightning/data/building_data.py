@@ -31,7 +31,7 @@ class BuildingDataModule(L.LightningDataModule):
         image_metadata_path: str | None = None,
         building_ids_path: str | None = None,
         validated_annotations_path: str | None = None,
-        use_only_validated_annotations: bool = True,
+        use_only_validated_annotations: bool = False,
         buffer_size: int = 4,
         add_polygon_mask: bool = True,
         batch_size: int = 16,
