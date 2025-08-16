@@ -137,14 +137,15 @@ class BuildingDataModule(L.LightningDataModule):
         building_train_df, building_test_df = train_test_split(
             building_df, test_size=self.test_size, random_state=self.random_state
         )
-        building_test_df, building_val_df = train_test_split(
-            building_test_df, test_size=0.5, random_state=self.random_state
-        )
+        # building_test_df, building_val_df = train_test_split(
+        #     building_test_df, test_size=0.5, random_state=self.random_state
+        # )
 
         self.building_transformer.fit(building_train_df)
 
         def make_dataset(meta_df):
             img_ds = BuildingImageDataset(
+                dataset_dir=self.dataset_dir,
                 image_metadata=image_df,
                 building_metadata=meta_df,
                 img_transformer=self.image_transformer,
@@ -156,7 +157,9 @@ class BuildingDataModule(L.LightningDataModule):
             return BuildingImageSequenceDataset.from_image_dataset(img_ds)
 
         self.train_dataset = make_dataset(building_train_df)
-        self.val_dataset = make_dataset(building_val_df)
+        # we're not doing hyperparameter tuning or early stopping, so no test/validation split
+        # use the full set for validation
+        self.val_dataset = make_dataset(building_test_df)
         self.test_dataset = make_dataset(building_test_df)
 
     def train_dataloader(self) -> DataLoader[list[BuildingImageData]]:
