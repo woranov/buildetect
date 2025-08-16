@@ -1,5 +1,6 @@
 import functools
 import logging
+import zipfile
 from pathlib import Path
 from typing import TypeAlias, overload
 
@@ -163,17 +164,38 @@ def _get_image_metadata(
 
     imgs_data = []
 
-    for img_path in (images_dir / "0").glob("**/*.png"):
-        date = parse_date_str(img_path.name)
-        building_id = img_path.parent.name
+    has_unpacked_images = any((images_dir / "0").glob("**/*.png"))
 
-        imgs_data.append(
-            {
-                "building_id": building_id,
-                "date": date,
-                "filename": img_path.name,
-            }
-        )
+    if has_unpacked_images:
+        for img_path in (images_dir / "0").glob("**/*.png"):
+            date = parse_date_str(img_path.name)
+            building_id = img_path.parent.name
+
+            imgs_data.append(
+                {
+                    "building_id": building_id,
+                    "date": date,
+                    "filename": img_path.name,
+                }
+            )
+    else:
+        for building_imgs_zip in (images_dir / "0").iterdir():
+            if not building_imgs_zip.is_file() or building_imgs_zip.suffix != ".zip":
+                continue
+
+            building_id = building_imgs_zip.stem
+
+            with zipfile.ZipFile(building_imgs_zip) as zf:
+                for item in zf.filelist:
+                    date = parse_date_str(item.filename)
+
+                    imgs_data.append(
+                        {
+                            "building_id": building_id,
+                            "date": date,
+                            "filename": item.filename,
+                        }
+                    )
 
     imgs_df = (
         pd.DataFrame(imgs_data)
