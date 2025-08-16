@@ -9,8 +9,8 @@ dependencies = [
     "jupyterlab>=4.4.1",
     "label-studio-sdk>=1.0.18",
     "matplotlib>=3.10.1",
-    "numpy>=2.2.5",
-    "onnx[cpu]>=1.18.0",
+    "numpy~=2.2.5",
+    "onnx>=1.18.0",
     "pandas>=2.2.3",
     "pillow>=11.2.1",
     "plotly>=6.0.1",
@@ -22,6 +22,9 @@ dependencies = [
     "tensorboardx>=2.6.4",
     "tqdm>=4.67.1",
     "lightning>=2.4.0",
+    "torch>=2.6.0",
+    "torchvision>=0.20.0",
+    "torchmetrics>=0.11.4",
 ]
 
 [dependency-groups]
@@ -34,7 +37,7 @@ dev = [
 cpu = [
     "cmake>=3.26",
     "ninja>=1.11.1.4",
-    "numpy>=2.2.5",
+    "numpy~=2.2.5",
     "packaging>=24.0",
     "setuptools-scm>=8",
     "torch>=2.6.0",
