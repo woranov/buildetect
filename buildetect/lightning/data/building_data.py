@@ -145,6 +145,7 @@ class BuildingDataModule(L.LightningDataModule):
 
         def make_dataset(meta_df):
             img_ds = BuildingImageDataset(
+                dataset_dir=self.dataset_dir,
                 image_metadata=image_df,
                 building_metadata=meta_df,
                 img_transformer=self.image_transformer,
