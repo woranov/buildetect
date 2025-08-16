@@ -1,0 +1,7 @@
+numpy
+onnxruntime-gpu
+pandas
+pillow
+shapely
+torch
+torchvision

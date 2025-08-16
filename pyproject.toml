@@ -11,7 +11,6 @@ dependencies = [
     "matplotlib>=3.10.1",
     "numpy>=2.2.5",
     "onnx[cpu]>=1.18.0",
-    "onnxruntime[cpu]>=1.22.1",
     "pandas>=2.2.3",
     "pillow>=11.2.1",
     "plotly>=6.0.1",
@@ -22,6 +21,7 @@ dependencies = [
     "tensorboard>=2.19.0",
     "tensorboardx>=2.6.4",
     "tqdm>=4.67.1",
+    "lightning>=2.4.0",
 ]
 
 [dependency-groups]
@@ -39,10 +39,10 @@ cpu = [
     "setuptools-scm>=8",
     "torch>=2.6.0",
     "torchvision>=0.20.0",
-    "lightning>=2.4.0",
     "wheel>=0.45.1",
+    "onnxruntime>=1.22.1",
 ]
-cu126 = ["torch>=2.6.0", "torchvision>=0.20.0", "lightning>=2.4.0"]
+cu126 = ["torch>=2.6.0", "torchvision>=0.20.0", "onnxruntime-gpu>=1.22.0"]
 
 [tool.uv]
 conflicts = [
@@ -57,6 +57,10 @@ torch = [
     { index = "pytorch-cpu", extra = "cpu" },
     { index = "pytorch-cu126", extra = "cu126" },
 ]
+torchvision = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-cu126", extra = "cu126" },
+]
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
@@ -67,6 +71,15 @@ explicit = true
 name = "pytorch-cu126"
 url = "https://download.pytorch.org/whl/cu126"
 explicit = true
+
+
+[project.scripts]
+lightning-classifier = "buildetect.lightning.models.image_sequence_classifier:cli"
+lightning-classifier-export = "buildetect.lightning.models.image_sequence_classifier:export"
+evaluate-classifier = "buildetect.evaluation.classifier_evaluation:main"
+label-studio-sync = "buildetect.label_studio.sync:main"
+label-studio-export = "buildetect.label_studio.export:main"
+
 
 [tool.ruff]
 target-version = "py311"
