@@ -22,7 +22,6 @@ from buildetect.preprocess import (
     add_polygon_mask_to_img,
     get_or_create_building_metadata,
     get_or_create_image_metadata,
-    to_date,
 )
 
 DataT = TypeVar("DataT")
@@ -62,6 +61,7 @@ class BuildingImageData(TypedDict):
     building_id: str
     date: str
     is_constructed: bool
+    is_constructed_confidence: float
     img_age: float
     img_age_norm: float
     building_age: float
@@ -81,6 +81,7 @@ class BuildingImageSequenceBatch(TypedDict):
     buffer_size: list[int]
     filename: list[list[str]]
     is_constructed: torch.Tensor
+    is_constructed_confidence: torch.Tensor
     img_age_norm: torch.Tensor
     building_age: torch.Tensor
     building_age_norm: torch.Tensor
@@ -243,8 +244,10 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
             dtype=torch.float32,
         )
 
-        construction_year_date = pd.to_datetime(f"{metadata_row['construction_year']}-07-02")
-        img_date = to_date(date)
+        construction_year_date = pd.to_datetime(
+            f"{metadata_row['construction_year']}-01-01"
+        )
+        img_date = pd.to_datetime(metadata_row["date_valid"])
 
         if metadata_row["is_constructed"]:
             building_age = (img_date - construction_year_date).days / 365.25
@@ -275,6 +278,7 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
             "building_id": building_id,
             "date": str(date),
             "is_constructed": metadata_row["is_constructed"],
+            "is_constructed_confidence": metadata_row["is_constructed_confidence"],
             "img_age": img_age,
             "img_age_norm": img_age_norm,
             "building_age": building_age,
@@ -386,6 +390,7 @@ def collate_building_series(
     building_ids_batch = []
     dates_batch = []
     is_constructed_batch = []
+    is_constructed_confidence_batch = []
     img_age_norm_batch = []
     building_age_batch = []
     building_age_norm_batch = []
@@ -411,6 +416,7 @@ def collate_building_series(
         current_series_images = []
         current_series_dates = []
         current_series_is_constructed = []
+        current_series_is_constructed_confidence = []
         current_series_img_age_norm = []
         current_series_filenames = []
 
@@ -418,6 +424,9 @@ def collate_building_series(
             current_series_images.append(item["image"])
             current_series_dates.append(item["date"])
             current_series_is_constructed.append(item["is_constructed"])
+            current_series_is_constructed_confidence.append(
+                item["is_constructed_confidence"]
+            )
             current_series_img_age_norm.append(item["img_age_norm"])
             current_series_filenames.append(item["filename"])
 
@@ -425,6 +434,9 @@ def collate_building_series(
         dates_batch.append(current_series_dates)
         is_constructed_batch.append(
             torch.tensor(current_series_is_constructed, dtype=torch.bool)
+        )
+        is_constructed_confidence_batch.append(
+            torch.tensor(current_series_is_constructed_confidence, dtype=torch.float32)
         )
         img_age_norm_batch.append(
             torch.tensor(current_series_img_age_norm, dtype=torch.float32)
@@ -443,6 +455,12 @@ def collate_building_series(
         padding_value=False,
     )
 
+    padded_is_constructed_confidence = pad_sequence(
+        is_constructed_confidence_batch,
+        batch_first=True,
+        padding_value=0.0,
+    )
+
     padded_img_age_norm = pad_sequence(
         img_age_norm_batch,
         batch_first=True,
@@ -453,6 +471,7 @@ def collate_building_series(
         # only tensors need to be padded
         "image": padded_images,  # (batch_size, max_series_len, C, H, W)
         "is_constructed": padded_is_constructed,  # (batch_size, max_series_len)
+        "is_constructed_confidence": padded_is_constructed_confidence,
         "img_age_norm": padded_img_age_norm,  # (batch_size, max_series_len)
         "date": dates_batch,
         "building_id": building_ids_batch,

@@ -8,7 +8,7 @@ import pandas as pd
 import torch
 from lightning.pytorch.cli import LightningCLI
 from torch import nn
-from torch.nn.utils.rnn import pack_padded_sequence
+from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 from buildetect.data import BuildingImageSequenceBatch, BuildingImageSequenceDataset
 from buildetect.evaluation.classification_metrics import BuildingEvaluationMetrics
@@ -89,7 +89,7 @@ class LightningImageSequenceClassifier(L.LightningModule):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         images = batch["image"]
         img_ages = batch["img_age_norm"]
-        targets = batch["is_constructed"].float()
+        targets = batch["is_constructed_confidence"]
         lengths = batch["lengths"]
 
         outputs = self.forward(images, img_ages, lengths)
@@ -110,7 +110,9 @@ class LightningImageSequenceClassifier(L.LightningModule):
 
         loss = self.loss(masked_outputs, masked_targets)
 
-        output_probs = torch.sigmoid(masked_outputs)
+        # pad to restore original dimensionality so that metrics can be computed per sequence
+        output_probs, _ = pad_packed_sequence(packed_outputs, batch_first=True)
+        output_probs = output_probs.sigmoid()  # [batch_size, seq_len]
 
         if stage == "train":
             if batch_idx % self.update_metrics_every == 0:
@@ -121,9 +123,9 @@ class LightningImageSequenceClassifier(L.LightningModule):
             self.test_metrics.update(batch, output_probs)
 
         preds = (torch.sigmoid(masked_outputs) > 0.5).int()
-        targets_int = masked_targets.int()
+        targets = masked_targets
 
-        return loss, preds, targets_int
+        return loss, preds, targets
 
     def training_step(
         self, batch: BuildingImageSequenceBatch, batch_idx: int

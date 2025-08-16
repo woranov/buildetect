@@ -111,6 +111,16 @@ METADATA_COLS = [
 # fmt: on
 
 
+# NOTE: we use first of january instead of mid-year as default replacement:
+#   * if we would use mid-year, the maximum error could get up to 20 years worst-case
+#   * with first of january, the maximum error is 12 months
+#   * however, this can yield images being labeled as true where no building is visible yet
+DATE_VALID_MONTH_DAY_REPLACEMENT = "01-01"
+"replacement for dates with missing month and date (e.g., 1985-00-00 -> 1985-01-01)"
+
+DATE_VALID_MONTH_DAY_MID_YEAR_REPLACEMENT = "07-02"
+
+
 def parse_date_str(filename: str) -> str:
     _, date = filename.split("_")
     date, _, _ = date.rpartition(".")
@@ -121,14 +131,23 @@ def parse_date_str(filename: str) -> str:
     return date
 
 
-def to_date(date_str: str, replacement: str = "07-02") -> pd.Timestamp:
+def to_valid_date_str(
+    date_str: str, replacement: str = DATE_VALID_MONTH_DAY_REPLACEMENT
+) -> str:
     if date_str.endswith("-00-00"):
-        return pd.to_datetime(date_str.replace("-00-00", f"-{replacement}"))
+        return date_str.replace("-00-00", f"-{replacement}")
 
     if date_str.endswith("-00"):  # just the day missing
-        return pd.to_datetime(date_str[:-2] + "01")
+        return date_str[:-2] + "01"
 
-    return pd.to_datetime(date_str)
+    return date_str
+
+
+def to_date(
+    date_str: str, replacement: str = DATE_VALID_MONTH_DAY_REPLACEMENT
+) -> pd.Timestamp:
+    valid_date_str = to_valid_date_str(date_str, replacement)
+    return pd.to_datetime(valid_date_str)
 
 
 def _get_image_metadata(
@@ -170,16 +189,42 @@ def _get_image_metadata(
         "construction_year"
     ]
 
-    # XXX: how do we handle construction year matching image date's year?
-    #   for now, use mid-year (july 2nd) as construction date
-    building_years_as_dates = building_years.map(lambda x: f"{x}-07-02")
+    building_years_as_dates = building_years.map(
+        lambda x: f"{x}-{DATE_VALID_MONTH_DAY_REPLACEMENT}"
+    )
     imgs_df = imgs_df.assign(
         construction_year=imgs_df["building_id"].map(building_years),
+        date=imgs_df["date"],
+        date_valid=imgs_df["date"].map(to_valid_date_str),
         is_constructed=(
             imgs_df["date"] >= imgs_df["building_id"].map(building_years_as_dates)
         ),
         polygon=imgs_df["building_id"].map(building_polygons),
-    ).set_index(["building_id", "date"])
+    )
+
+    imgs_df["is_constructed_confidence"] = np.where(
+        imgs_df["is_constructed"],
+        1.0,
+        0.0,
+    )
+
+    @functools.lru_cache(maxsize=1000)
+    def get_total_days_in_year(date: pd.Timestamp) -> int:
+        return (date + pd.offsets.YearEnd()).dayofyear
+
+    def get_relative_day_of_year(date: pd.Timestamp) -> float:
+        total_days = get_total_days_in_year(date)
+        return date.dayofyear / total_days
+
+    imgs_dates = imgs_df["date"].map(
+        lambda x: to_date(x, replacement=DATE_VALID_MONTH_DAY_MID_YEAR_REPLACEMENT)
+    )
+    calc_confidence_mask = imgs_dates.dt.year == imgs_df["construction_year"]
+    imgs_df.loc[calc_confidence_mask, "is_constructed_confidence"] = imgs_dates[
+        calc_confidence_mask
+    ].map(get_relative_day_of_year)
+
+    imgs_df = imgs_df.set_index(["building_id", "date"])
 
     if not imgs_df.index.is_unique:
         raise ValueError(
@@ -252,7 +297,7 @@ class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
 
         X_processed = self._preprocess_data(X)
 
-        self.transformer.fit(X_processed, y) # type: ignore
+        self.transformer.fit(X_processed, y)  # type: ignore
         return self
 
     @overload
@@ -262,8 +307,6 @@ class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
     @overload
     def scale_year(self, year: torch.Tensor) -> torch.Tensor: ...
     def scale_year(self, year: FloatOrArray) -> FloatOrArray:
-        check_is_fitted(self)
-
         return (year - self.norm_year_min) / (self.norm_year_max - self.norm_year_min)
 
     @overload
@@ -275,8 +318,6 @@ class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
     @overload
     def inverse_scale_year(self, year: torch.Tensor) -> torch.Tensor: ...
     def inverse_scale_year(self, year: FloatOrArray) -> FloatOrArray:
-        check_is_fitted(self)
-
         return (year * (self.norm_year_max - self.norm_year_min)) + self.norm_year_min
 
     @overload
@@ -286,8 +327,6 @@ class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
     @overload
     def scale_age(self, age: torch.Tensor) -> torch.Tensor: ...
     def scale_age(self, age: FloatOrArray) -> FloatOrArray:
-        check_is_fitted(self)
-
         construction_year = self.norm_year_max - age
 
         return self.scale_year(construction_year)
@@ -301,8 +340,6 @@ class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
     @overload
     def inverse_scale_age(self, age_norm: torch.Tensor) -> torch.Tensor: ...
     def inverse_scale_age(self, age_norm: FloatOrArray) -> FloatOrArray:
-        check_is_fitted(self)
-
         construction_year = self.inverse_scale_year(age_norm)
         return self.norm_year_max - construction_year
 
@@ -311,7 +348,7 @@ class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
 
         X_processed = self._preprocess_data(X)
 
-        out = self.transformer.transform(X_processed) # type: ignore
+        out = self.transformer.transform(X_processed)  # type: ignore
         assert not isinstance(out, scipy.sparse.spmatrix)
 
         return out
@@ -326,7 +363,7 @@ class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
 
     def __sklearn_is_fitted__(self) -> bool:
         try:
-            check_is_fitted(self.transformer) # type: ignore
+            check_is_fitted(self.transformer)  # type: ignore
             return True
         except NotFittedError:
             return False
