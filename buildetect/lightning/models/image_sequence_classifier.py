@@ -1,4 +1,7 @@
 import logging
+from io import BytesIO
+from pathlib import Path
+from typing import Any
 
 import lightning as L
 import pandas as pd
@@ -197,6 +200,41 @@ class LightningImageSequenceClassifier(L.LightningModule):
             weight_decay=self.weight_decay,
         )
         return optimizer
+
+    def to_onnx(
+        self,
+        file_path: str | Path | BytesIO,
+        input_sample: Any | None = None,
+        image_channels: int = 4,
+        **kwargs: Any,
+    ) -> None:
+        if input_sample is None:
+            input_sample = (
+                torch.randn(1, 3, image_channels, 224, 224),
+                torch.randn(1, 3),
+                torch.tensor([3]),
+            )
+
+        # Outputs warning:
+        #   Exporting a model to ONNX with a batch_size other than 1, with a variable length with
+        #   LSTM can cause an error when running the ONNX model with a different batch size.
+        #   Make sure to save the model with a batch size of 1, or define the initial states (h0/c0)
+        #   as inputs of the model.
+        # But seems to work fine.
+
+        return super().to_onnx(
+            file_path,
+            input_sample,
+            input_names=["images", "img_ages", "lengths"],
+            output_names=["logits"],
+            dynamic_axes={
+                "images": {0: "batch_size", 1: "seq_len"},
+                "img_ages": {0: "batch_size", 1: "seq_len"},
+                "lengths": {0: "batch_size"},
+                "logits": {0: "batch_size", 1: "seq_len"},
+            },
+            **kwargs,
+        )
 
 
 def cli():
