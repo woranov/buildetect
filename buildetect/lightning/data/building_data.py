@@ -1,7 +1,8 @@
-from os import PathLike
+import logging
 from pathlib import Path
 
 import lightning as L
+import pandas as pd
 from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader
 
@@ -19,6 +20,8 @@ from buildetect.preprocess import (
     get_or_create_image_metadata,
 )
 
+logger = logging.getLogger(__name__)
+
 
 class BuildingDataModule(L.LightningDataModule):
     def __init__(
@@ -27,6 +30,8 @@ class BuildingDataModule(L.LightningDataModule):
         building_metadata_path: str | None = None,
         image_metadata_path: str | None = None,
         building_ids_path: str | None = None,
+        validated_annotations_path: str | None = None,
+        use_only_validated_annotations: bool = True,
         buffer_size: int = 4,
         add_polygon_mask: bool = True,
         batch_size: int = 16,
@@ -43,9 +48,11 @@ class BuildingDataModule(L.LightningDataModule):
         self.image_metadata_path = (
             Path(image_metadata_path) if image_metadata_path else None
         )
-        self.building_ids_path = (
-            Path(building_ids_path) if building_ids_path else None
+        self.building_ids_path = Path(building_ids_path) if building_ids_path else None
+        self.validated_annotations_path = (
+            Path(validated_annotations_path) if validated_annotations_path else None
         )
+        self.use_only_validated_annotations = use_only_validated_annotations
         self.buffer_size = buffer_size
         self.add_polygon_mask = add_polygon_mask
         self.image_transformer = RESNET_TRANSFORM
@@ -63,14 +70,69 @@ class BuildingDataModule(L.LightningDataModule):
         building_df = get_or_create_building_metadata(
             self.dataset_dir, path=self.building_metadata_path
         )
+
+        validated_df = None
+        filter_building_ids: list[str] | None = None
+
+        if self.validated_annotations_path:
+            validated_df = pd.read_csv(self.validated_annotations_path)
+            if self.use_only_validated_annotations:
+                filter_building_ids = validated_df["building_id"].unique().tolist()
+
         if self.building_ids_path:
-            building_ids = Path(self.building_ids_path).read_text().splitlines()
-            building_df = building_df.loc[building_ids]
+            if self.validated_annotations_path and self.use_only_validated_annotations:
+                logger.warning(
+                    "both `building_ids_path` and `validated_annotations_path` are set."
+                )
+
+            filter_building_ids = Path(self.building_ids_path).read_text().splitlines()
+
+        if filter_building_ids:
+            building_df = building_df.loc[filter_building_ids]
             print(f"filtered building_df: {len(building_df)=}")
 
         image_df = get_or_create_image_metadata(
             self.dataset_dir, path=self.image_metadata_path
         )
+        if validated_df is not None:
+            validated_year_by_bid = validated_df.set_index("building_id")[
+                "first_construction_date"
+            ]
+            # update with validated years
+            updateable_images = image_df.index.get_level_values("building_id").isin(
+                validated_year_by_bid.index
+            )
+            image_df.loc[updateable_images, "is_constructed"] = image_df.loc[
+                updateable_images
+            ].index.get_level_values("date") >= image_df.loc[
+                updateable_images
+            ].index.get_level_values("building_id").map(validated_year_by_bid)
+            image_df.loc[updateable_images, "is_constructed_confidence"] = (
+                image_df.loc[updateable_images].index.get_level_values("date")
+                >= image_df.loc[updateable_images]
+                .index.get_level_values("building_id")
+                .map(validated_year_by_bid)
+            ).astype(float)
+
+            updateable_buildings = building_df.index.isin(validated_year_by_bid.index)
+
+            def update_construction_year(bid):
+                validated_year = int(validated_year_by_bid[bid].split("-")[0])
+                original_year = building_df.loc[bid, "construction_year"]
+                first_image_year = int(
+                    image_df.xs(bid, level="building_id").index.min().split("-")[0]
+                )
+
+                if validated_year > original_year:  # pyright: ignore[reportOperatorIssue]
+                    return max(validated_year, first_image_year)
+                else:
+                    return original_year
+
+            building_df.loc[updateable_buildings, "construction_year"] = (
+                building_df.loc[updateable_buildings]
+                .index.map(update_construction_year)
+                .values
+            )
 
         building_train_df, building_test_df = train_test_split(
             building_df, test_size=self.test_size, random_state=self.random_state

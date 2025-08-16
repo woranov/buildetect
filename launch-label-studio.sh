@@ -1,7 +1,7 @@
 #!/bin/bash
 
 if [[ "$*" == *"--postgres"* ]]; then
-    uv run --isolated --with label-studio --env-file=.env label-studio start --init -db postgresql
+    EXPERIMENTAL_FEATURES=1 uv run --isolated --with label-studio --env-file=.env label-studio start -db postgresql
 else
-    DJANGO_DB=sqlite uv run --isolated --with label-studio --env-file=.env label-studio start
+    EXPERIMENTAL_FEATURES=1 DJANGO_DB=sqlite uv run --isolated --with label-studio --env-file=.env label-studio start
 fi
