@@ -219,7 +219,7 @@ def _get_image_metadata(
         date=imgs_df["date"],
         date_valid=imgs_df["date"].map(to_valid_date_str),
         is_constructed=(
-            imgs_df["date"] >= imgs_df["building_id"].map(building_years_as_dates)
+            imgs_df["date"].map(to_valid_date_str) >= imgs_df["building_id"].map(building_years_as_dates)
         ),
         polygon=imgs_df["building_id"].map(building_polygons),
     )
