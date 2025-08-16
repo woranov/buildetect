@@ -365,4 +365,3 @@ class BuildingEvaluationMetrics:
             metric_name = get_name(metric_name)
             results[metric_name] = metric.compute()
         return results
-

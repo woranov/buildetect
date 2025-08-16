@@ -213,14 +213,8 @@ def plot_building_image_latest(
     fill_color_rgba: str = "rgba(255, 0, 0, 0.2)",
     outline_width: int = 2,
 ) -> go.Figure:
-    building_img_data = cast(
-        pd.DataFrame, data.xs(building_id, level="building_id")
-    )
-    building_img_data = (
-        building_img_data
-        .sort_values("date", ascending=False)
-        .iloc[0]
-    )
+    building_img_data = cast(pd.DataFrame, data.xs(building_id, level="building_id"))
+    building_img_data = building_img_data.sort_values("date", ascending=False).iloc[0]
 
     img = load_building_image(
         dataset_dir=DEFAULT_DATASET_DIR,
@@ -259,9 +253,7 @@ def plot_building_image_timeline(
     fill_color_rgba: str = "rgba(255, 0, 0, 0.2)",
     outline_width: int = 2,
 ) -> go.Figure:
-    building_img_data = cast(
-        pd.DataFrame, data.xs(building_id, level="building_id")
-    )
+    building_img_data = cast(pd.DataFrame, data.xs(building_id, level="building_id"))
     building_img_data = building_img_data.sort_values("date")
 
     images = []

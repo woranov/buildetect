@@ -221,7 +221,6 @@ class LightningFusionRegressor(L.LightningModule):
         #         age_emb_trainable += param.numel()
         #         print(f"AGE_EMB TRAINABLE: {name} ({param.numel():,} params)")
 
-
     def forward(
         self, batch: BuildingImageSequenceBatch, batch_idx: int
     ) -> torch.Tensor:

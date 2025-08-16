@@ -70,8 +70,12 @@ class EvaluationExport(NamedTuple):
     @classmethod
     def load(cls: type[Self], path: Path) -> Self:
         metrics = pd.read_csv(path / "metrics.csv", index_col=0)
-        building_predictions = pd.read_csv(path / "building_predictions.csv", index_col="building_id")
-        image_predictions = pd.read_csv(path / "image_predictions.csv", index_col="building_id")
+        building_predictions = pd.read_csv(
+            path / "building_predictions.csv", index_col="building_id"
+        )
+        image_predictions = pd.read_csv(
+            path / "image_predictions.csv", index_col="building_id"
+        )
 
         return cls(
             metrics=metrics,
@@ -79,12 +83,11 @@ class EvaluationExport(NamedTuple):
             image_predictions=image_predictions,
         )
 
-
     def batch(self, batch_size: int = 1000) -> Iterator[Self]:
         total_rows = len(self.building_predictions)
         for start in range(0, total_rows, batch_size):
             end = min(start + batch_size, total_rows)
-            
+
             batch_building_predictions = self.building_predictions.iloc[start:end]
             batch_image_predictions = self.image_predictions.loc[
                 batch_building_predictions.index
@@ -252,7 +255,7 @@ def evaluate_classifier(
 
 
 def main() -> int:
-    OLD_MODEL = True
+    OLD_MODEL = False
 
     dataset = BuildingImageSequenceDataset.from_image_dataset(
         BuildingImageDataset.load(add_polygon_mask=not OLD_MODEL)
@@ -263,9 +266,9 @@ def main() -> int:
 
     if not OLD_MODEL:
         model = LightningImageSequenceClassifier.load_from_checkpoint(
-            "lightning_logs/version_61/checkpoints/epoch=9-step=3040.ckpt"
+            "./lightning_logs/version_74/checkpoints/epoch=8-step=10485.ckpt"
         )
-        model_name = "image_sequence_classifier_61"
+        model_name = "image_sequence_classifier_74"
     else:
         model = ImageSequenceClassifier.from_saved(
             Path("./saved_models/cnn_lstm2_best_model.pth")
@@ -282,7 +285,6 @@ def main() -> int:
     pprint(evaluation.metrics.compute())
 
     return 0
-
 
 
 if __name__ == "__main__":

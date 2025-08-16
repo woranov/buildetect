@@ -106,7 +106,7 @@ class ImageFeatureExtractor(nn.Module):
                 f"expected no unexpected keys, but got: {unexpected_keys}"
             )
 
-        cnn.fc = nn.Identity() # type: ignore
+        cnn.fc = nn.Identity()  # type: ignore
 
         if input_channels == 4:
             old_conv = cnn.conv1
@@ -114,10 +114,10 @@ class ImageFeatureExtractor(nn.Module):
             cnn.conv1 = nn.Conv2d(
                 in_channels=4,
                 out_channels=old_conv.out_channels,
-                kernel_size=old_conv.kernel_size, # type: ignore
-                stride=old_conv.stride, # type: ignore
-                padding=old_conv.padding, # type: ignore
-                bias=old_conv.bias is not None
+                kernel_size=old_conv.kernel_size,  # type: ignore
+                stride=old_conv.stride,  # type: ignore
+                padding=old_conv.padding,  # type: ignore
+                bias=old_conv.bias is not None,
             )
 
             with torch.no_grad():
@@ -142,7 +142,7 @@ class ImageFeatureExtractor(nn.Module):
             # remove avgpool and fc (last 2)
             feature_layers = all_children[:-2]
             target_params = feature_layers[-cnn_trainable_layers:]
-            
+
             for layer in target_params:
                 for param in layer.parameters():
                     param.requires_grad = True
