@@ -179,7 +179,7 @@ def _get_image_metadata(
                 }
             )
     else:
-        for building_imgs_zip in (images_dir / "0").iterdir():
+        for building_imgs_zip in (images_dir / "4").iterdir():
             if not building_imgs_zip.is_file() or building_imgs_zip.suffix != ".zip":
                 continue
 

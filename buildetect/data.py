@@ -245,7 +245,7 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
         )
 
         construction_year_date = pd.to_datetime(
-            f"{metadata_row['construction_year']}-01-01"
+            f"{int(metadata_row['construction_year'])}-01-01"
         )
         img_date = pd.to_datetime(metadata_row["date_valid"])
 
