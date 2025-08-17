@@ -15,7 +15,7 @@ PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 
 def model_fn(model_dir: str | None = None) -> onnxruntime.InferenceSession:
-    path = Path(model_dir or ".") / "model.onnx"
+    path = Path(model_dir or ".") / "sample-model.onnx"
     return onnxruntime.InferenceSession(path, providers=PROVIDERS)
 
 
