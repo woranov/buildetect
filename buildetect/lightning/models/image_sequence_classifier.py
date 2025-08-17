@@ -37,6 +37,7 @@ class LightningImageSequenceClassifier(L.LightningModule):
     def __init__(
         self,
         feature_model: ImageFeatureExtractor | None = None,
+        use_soft_labels: bool = False,
         lr: float = 1e-4,
         weight_decay: float = 1e-5,
     ):
@@ -45,6 +46,7 @@ class LightningImageSequenceClassifier(L.LightningModule):
 
         self.lr = lr
         self.weight_decay = weight_decay
+        self.use_soft_labels = use_soft_labels
 
         self.feature_model = (
             ImageFeatureExtractor() if feature_model is None else feature_model
@@ -89,7 +91,11 @@ class LightningImageSequenceClassifier(L.LightningModule):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         images = batch["image"]
         img_ages = batch["img_age_norm"]
-        targets = batch["is_constructed_confidence"]
+        targets = torch.cond(
+            self.use_soft_labels,
+            lambda: batch["is_constructed_confidence"],
+            lambda: batch["is_constructed"].float(),
+        )
         lengths = batch["lengths"]
 
         outputs = self.forward(images, img_ages, lengths)
@@ -205,7 +211,7 @@ class LightningImageSequenceClassifier(L.LightningModule):
 
     def to_onnx(
         self,
-        file_path: str | Path | BytesIO,
+        file_path: str | Path | BytesIO | None = None,
         input_sample: Any | None = None,
         image_channels: int = 4,
         **kwargs: Any,
@@ -224,7 +230,7 @@ class LightningImageSequenceClassifier(L.LightningModule):
         #   as inputs of the model.
         # But seems to work fine.
 
-        return super().to_onnx(
+        super().to_onnx(
             file_path,
             input_sample,
             input_names=["images", "img_ages", "lengths"],
@@ -248,7 +254,7 @@ def cli():
             "log_every_n_steps": 5,
         },
         # subclass_mode_model=True,
-        seed_everything_default=42,
+        seed_everything_default=420,
         # run=False,
     )
 
@@ -261,7 +267,7 @@ def export():
     )
     parser.add_argument("ckpt_path", type=str, help="Path to the checkpoint file.")
     # parser.add_argument(
-    #     "output_path", type=str, 
+    #     "output_path", type=str,
     #     default="model.onnx",
     #     help="Path to save the exported ONNX model."
     # )
@@ -282,6 +288,7 @@ def export():
     logger.info(f"Model exported to {dest}")
 
     return 0
+
 
 if __name__ == "__main__":
     cli()

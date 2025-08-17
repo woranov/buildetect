@@ -8,7 +8,8 @@ import pandas as pd
 import torch
 from torch.nn.utils.rnn import unpad_sequence
 
-from . import preprocess
+import preprocess  # isort: skip
+
 
 PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
 

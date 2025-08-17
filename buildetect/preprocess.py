@@ -164,10 +164,10 @@ def _get_image_metadata(
 
     imgs_data = []
 
-    has_unpacked_images = any((images_dir / "0").glob("**/*.png"))
+    has_unpacked_images = any((images_dir / "4").glob("**/*.png"))
 
     if has_unpacked_images:
-        for img_path in (images_dir / "0").glob("**/*.png"):
+        for img_path in (images_dir / "4").glob("**/*.png"):
             date = parse_date_str(img_path.name)
             building_id = img_path.parent.name
 

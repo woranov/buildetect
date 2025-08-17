@@ -3,6 +3,7 @@ from typing import Literal, Self, TypedDict
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torchvision.models as models
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
@@ -31,20 +32,54 @@ def load_moco_encoder_weights():
 
 class ImageSequenceModelConfig(TypedDict):
     reverse_chronological_order: bool
-    pretrained_cnn: Literal["resnet18", "resnet34", "resnet50"]
+    pretrained_cnn: Literal["resnet18", "resnet34", "resnet50", "custom"]
     pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str
     cnn_trainable_layers: int
     dropout: float
     lstm_hidden_dim: int
     lstm_layers: int
     lstm_bidirectional: bool
+    lstm_type: Literal["LSTM", "GRU"]
+
+
+class SimpleFeatureCNN(nn.Module):
+    def __init__(self, input_channels: int = 3, output_dim=128):
+        super().__init__()
+
+        self.conv1 = nn.Conv2d(input_channels, 32, kernel_size=3, padding=1)
+        self.maxpool1 = nn.MaxPool2d(2)
+
+        self.conv2 = nn.Conv2d(32, 64, kernel_size=3, padding=1)
+        self.maxpool2 = nn.MaxPool2d(3)
+
+        self.conv3 = nn.Conv2d(64, 128, kernel_size=3, padding=1)
+        self.global_pool = nn.AdaptiveAvgPool2d((1, 1))
+
+        self.fc = nn.Linear(128, output_dim)
+
+    def forward(self, x):
+        x = F.relu(self.conv1(x))
+        x = self.maxpool1(x)
+
+        x = F.relu(self.conv2(x))
+        x = self.maxpool2(x)
+
+        x = F.relu(self.conv3(x))
+        x = self.global_pool(x)  # [B, 128, 1, 1]
+
+        x = x.view(x.size(0), -1)  # [B, 128]
+
+        features = self.fc(x)  # [B, output_dim]
+        return features
 
 
 class ImageFeatureExtractor(nn.Module):
     def __init__(
         self,
         reverse_chronological_order: bool = True,
-        pretrained_cnn: Literal["resnet18", "resnet34", "resnet50"] = "resnet18",
+        pretrained_cnn: Literal[
+            "resnet18", "resnet34", "resnet50", "custom"
+        ] = "resnet18",
         pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str = "DEFAULT",
         cnn_trainable_layers: int = 2,
         input_channels: Literal[3, 4] = 4,
@@ -52,6 +87,7 @@ class ImageFeatureExtractor(nn.Module):
         lstm_hidden_dim: int = 512,
         lstm_layers: int = 1,
         lstm_bidirectional: bool = True,
+        lstm_type: Literal["LSTM", "GRU"] = "LSTM",
     ):
         super().__init__()
 
@@ -64,6 +100,7 @@ class ImageFeatureExtractor(nn.Module):
             "lstm_hidden_dim": lstm_hidden_dim,
             "lstm_layers": lstm_layers,
             "lstm_bidirectional": lstm_bidirectional,
+            "lstm_type": lstm_type,
         }
 
         self.reverse_chronological_order = reverse_chronological_order
@@ -91,6 +128,13 @@ class ImageFeatureExtractor(nn.Module):
 
             self.cnn_output_dim = cnn.fc.in_features  # 2048 for ResNet50
 
+        elif pretrained_cnn == "custom":
+            if pretrained_cnn_weights != "DEFAULT":
+                raise ValueError("Custom CNN does not support pretrained weights")
+
+            cnn = SimpleFeatureCNN(input_channels=input_channels)
+            self.cnn_output_dim = cnn.fc.out_features  # 256 for SimpleFeatureCNN
+
         else:
             raise NotImplementedError(f"{pretrained_cnn!r} not supported")
 
@@ -106,22 +150,23 @@ class ImageFeatureExtractor(nn.Module):
                 f"expected no unexpected keys, but got: {unexpected_keys}"
             )
 
-        cnn.fc = nn.Identity()  # type: ignore
+        if pretrained_cnn != "custom":
+            cnn.fc = nn.Identity()  # type: ignore
 
-        if input_channels == 4:
-            old_conv = cnn.conv1
+            if input_channels == 4:
+                old_conv = cnn.conv1
 
-            cnn.conv1 = nn.Conv2d(
-                in_channels=4,
-                out_channels=old_conv.out_channels,
-                kernel_size=old_conv.kernel_size,  # type: ignore
-                stride=old_conv.stride,  # type: ignore
-                padding=old_conv.padding,  # type: ignore
-                bias=old_conv.bias is not None,
-            )
+                cnn.conv1 = nn.Conv2d(
+                    in_channels=4,
+                    out_channels=old_conv.out_channels,
+                    kernel_size=old_conv.kernel_size,  # type: ignore
+                    stride=old_conv.stride,  # type: ignore
+                    padding=old_conv.padding,  # type: ignore
+                    bias=old_conv.bias is not None,
+                )
 
-            with torch.no_grad():
-                cnn.conv1.weight[:, :3] = old_conv.weight
+                with torch.no_grad():
+                    cnn.conv1.weight[:, :3] = old_conv.weight
 
         self.cnn = cnn
 
@@ -155,14 +200,24 @@ class ImageFeatureExtractor(nn.Module):
             lstm_hidden_dim * 2 if lstm_bidirectional else lstm_hidden_dim
         )
 
-        self.lstm = nn.LSTM(
-            input_size=lstm_input_dim,
-            hidden_size=lstm_hidden_dim,
-            num_layers=lstm_layers,
-            batch_first=True,  # expects (batch, seq, feature)
-            bidirectional=lstm_bidirectional,
-            dropout=dropout if lstm_layers > 1 else 0.0,
-        )
+        if lstm_type == "GRU":
+            self.lstm = nn.GRU(
+                input_size=lstm_input_dim,
+                hidden_size=lstm_hidden_dim,
+                num_layers=lstm_layers,
+                batch_first=True,  # expects (batch, seq, feature)
+                bidirectional=lstm_bidirectional,
+                dropout=dropout if lstm_layers > 1 else 0.0,
+            )
+        else:
+            self.lstm = nn.LSTM(
+                input_size=lstm_input_dim,
+                hidden_size=lstm_hidden_dim,
+                num_layers=lstm_layers,
+                batch_first=True,  # expects (batch, seq, feature)
+                bidirectional=lstm_bidirectional,
+                dropout=dropout if lstm_layers > 1 else 0.0,
+            )
 
     def forward(
         self,
@@ -194,7 +249,9 @@ class ImageFeatureExtractor(nn.Module):
             enforce_sorted=False,  # allow unsorted lengths
         )
 
-        packed_output, (h_n, c_n) = self.lstm(packed_input)
+        packed_output, h = self.lstm(packed_input)
+
+        h_n = h[0] if isinstance(self.lstm, nn.LSTM) else h
 
         # unpack the sequences back to padded format
         lstm_out, output_lengths = pad_packed_sequence(
