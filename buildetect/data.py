@@ -55,6 +55,20 @@ RESNET_TRANSFORM: ImgTransformer = T.Compose(
 )
 
 
+def make_img_transformer(
+    img_size: int = 224,
+):
+    return T.Compose(
+        [
+            T.Resize((img_size, img_size)),
+            T.ToTensor(),
+            DynamicNormalize(
+                mean=[0.485, 0.456, 0.406, 0.5], std=[0.229, 0.224, 0.225, 0.5]
+            ),
+        ]
+    )
+
+
 class BuildingImageData(TypedDict):
     image: torch.Tensor
     image_size: tuple[int, int]
@@ -122,14 +136,16 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
         image_metadata: pd.DataFrame,
         building_metadata: pd.DataFrame,
         dataset_dir: Path = DEFAULT_DATASET_DIR,
-        img_transformer: ImgTransformer = RESNET_TRANSFORM,
+        img_transformer: ImgTransformer | None = None,
+        img_resize: int = 64,
         building_transformer: BuildingMetadataTransformer = DEFAULT_BUILDING_TRANSFORMER,
         add_polygon_mask: bool = True,
         buffer_size: int = 4,
         load_imgs_via_zip: bool = False,
     ):
         self.dataset_dir = dataset_dir
-        self.img_transformer = img_transformer
+        self.img_size = img_resize
+        self.img_transformer: ImgTransformer = img_transformer or make_img_transformer(img_resize)
         self.building_transformer = building_transformer
         self.image_metadata = image_metadata
         self.building_metadata = building_metadata

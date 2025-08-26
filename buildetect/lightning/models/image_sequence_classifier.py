@@ -13,6 +13,7 @@ from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 from buildetect.data import BuildingImageSequenceBatch, BuildingImageSequenceDataset
 from buildetect.evaluation.classification_metrics import BuildingEvaluationMetrics
 from buildetect.lightning.data.building_data import BuildingDataModule
+from buildetect.models.hybrid_loss import HybridFirstEventLoss
 from buildetect.models.image_feature_extractor import ImageFeatureExtractor
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,8 @@ class LightningImageSequenceClassifier(L.LightningModule):
         use_soft_labels: bool = False,
         lr: float = 1e-4,
         weight_decay: float = 1e-5,
+        use_hybrid_loss: bool = False,
+        hybrid_loss_lambda: float = 0.5,
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -47,6 +50,8 @@ class LightningImageSequenceClassifier(L.LightningModule):
         self.lr = lr
         self.weight_decay = weight_decay
         self.use_soft_labels = use_soft_labels
+        self.use_hybrid_loss = use_hybrid_loss
+        self.hybrid_loss_lambda = hybrid_loss_lambda
 
         self.feature_model = (
             ImageFeatureExtractor() if feature_model is None else feature_model
@@ -57,7 +62,17 @@ class LightningImageSequenceClassifier(L.LightningModule):
             nn.Linear(self.feature_model.lstm_output_dim, 1),
         )
 
-        self.loss = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(1.0))
+        self.item_loss = nn.BCEWithLogitsLoss(reduction="mean", pos_weight=torch.tensor(1.0))
+        if use_hybrid_loss:
+            self.loss = HybridFirstEventLoss(
+                item_loss=self.item_loss,
+                reg_loss=nn.HuberLoss(reduction="mean"),
+                lam=self.hybrid_loss_lambda,
+                normalize=True,
+            )
+        else:
+            self.loss = self.item_loss
+
         self.update_metrics_every = 10
 
         self._init_metrics()
@@ -74,7 +89,7 @@ class LightningImageSequenceClassifier(L.LightningModule):
         assert isinstance(dataloader.dataset, BuildingImageSequenceDataset)
 
         loss_pos_weight = get_loss_pos_weight(dataloader.dataset.image_metadata)
-        self.loss.pos_weight = loss_pos_weight
+        self.item_loss.pos_weight = loss_pos_weight
 
     def forward(
         self,
@@ -99,27 +114,36 @@ class LightningImageSequenceClassifier(L.LightningModule):
         lengths = batch["lengths"]
 
         outputs = self.forward(images, img_ages, lengths)
-        outputs = outputs.squeeze(-1)  # [batch_size, seq_len]
+        outputs = outputs.squeeze(-1)  # [B, T]
 
-        lengths_cpu = lengths.cpu()
+        if isinstance(self.loss, HybridFirstEventLoss):
+            # hybrid loss needs padded [B, T] + lengths
+            loss = self.loss(outputs, targets, lengths)
+            output_probs = torch.sigmoid(outputs)  # [B, T]
 
-        packed_outputs = pack_padded_sequence(
-            outputs, lengths_cpu, batch_first=True, enforce_sorted=False
-        )
+            preds = (output_probs > 0.5).int()
+            targets_out = targets
+        else:
+            # item loss works fine on packed data
+            packed_outputs = pack_padded_sequence(
+                outputs, lengths.cpu(), batch_first=True, enforce_sorted=False
+            )
+            packed_targets = pack_padded_sequence(
+                targets, lengths.cpu(), batch_first=True, enforce_sorted=False
+            )
+            masked_outputs = packed_outputs.data
+            masked_targets = packed_targets.data
 
-        packed_targets = pack_padded_sequence(
-            targets, lengths_cpu, batch_first=True, enforce_sorted=False
-        )
+            loss = self.loss(masked_outputs, masked_targets)
 
-        masked_outputs = packed_outputs.data
-        masked_targets = packed_targets.data
+            # restore for metrics
+            output_probs, _ = pad_packed_sequence(packed_outputs, batch_first=True)
+            output_probs = torch.sigmoid(output_probs)  # [B, T]
 
-        loss = self.loss(masked_outputs, masked_targets)
+            preds = (torch.sigmoid(masked_outputs) > 0.5).int()
+            targets_out = masked_targets
 
-        # pad to restore original dimensionality so that metrics can be computed per sequence
-        output_probs, _ = pad_packed_sequence(packed_outputs, batch_first=True)
-        output_probs = output_probs.sigmoid()  # [batch_size, seq_len]
-
+        # metrics
         if stage == "train":
             if batch_idx % self.update_metrics_every == 0:
                 self.train_metrics.update(batch, output_probs)
@@ -128,10 +152,8 @@ class LightningImageSequenceClassifier(L.LightningModule):
         elif stage == "test":
             self.test_metrics.update(batch, output_probs)
 
-        preds = (torch.sigmoid(masked_outputs) > 0.5).int()
-        targets = masked_targets
+        return loss, preds, targets_out
 
-        return loss, preds, targets
 
     def training_step(
         self, batch: BuildingImageSequenceBatch, batch_idx: int
@@ -201,13 +223,13 @@ class LightningImageSequenceClassifier(L.LightningModule):
         # Reset all metrics
         self.test_metrics.reset()
 
-    def configure_optimizers(self):
-        optimizer = torch.optim.Adam(
-            self.parameters(),
-            lr=self.lr,
-            weight_decay=self.weight_decay,
-        )
-        return optimizer
+    # def configure_optimizers(self):
+    #     optimizer = torch.optim.Adam(
+    #         self.parameters(),
+    #         lr=self.lr,
+    #         weight_decay=self.weight_decay,
+    #     )
+    #     return optimizer
 
     def to_onnx(
         self,
@@ -254,7 +276,7 @@ def cli():
             "log_every_n_steps": 5,
         },
         # subclass_mode_model=True,
-        seed_everything_default=420,
+        seed_everything_default=69420,
         # run=False,
     )
 

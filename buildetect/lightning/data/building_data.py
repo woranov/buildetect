@@ -15,6 +15,7 @@ from buildetect.data import (
     make_dataloader,
 )
 from buildetect.preprocess import (
+    DATE_VALID_MONTH_DAY_REPLACEMENT,
     BuildingMetadataTransformer,
     get_or_create_building_metadata,
     get_or_create_image_metadata,
@@ -27,6 +28,9 @@ class BuildingDataModule(L.LightningDataModule):
     def __init__(
         self,
         dataset_dir: str = str(DEFAULT_DATASET_DIR),
+        image_size: int = 224,
+        recreate_metadata: bool = False,
+        date_fix: str = DATE_VALID_MONTH_DAY_REPLACEMENT,
         building_metadata_path: str | None = None,
         image_metadata_path: str | None = None,
         building_ids_path: str | None = None,
@@ -42,12 +46,15 @@ class BuildingDataModule(L.LightningDataModule):
     ):
         super().__init__()
         self.dataset_dir = Path(dataset_dir)
+        self.image_size = image_size
         self.building_metadata_path = (
             Path(building_metadata_path) if building_metadata_path else None
         )
         self.image_metadata_path = (
             Path(image_metadata_path) if image_metadata_path else None
         )
+        self.recreate_metadata = recreate_metadata
+        self.date_fix = date_fix
         self.building_ids_path = Path(building_ids_path) if building_ids_path else None
         self.validated_annotations_path = (
             Path(validated_annotations_path) if validated_annotations_path else None
@@ -55,7 +62,7 @@ class BuildingDataModule(L.LightningDataModule):
         self.use_only_validated_annotations = use_only_validated_annotations
         self.buffer_size = buffer_size
         self.add_polygon_mask = add_polygon_mask
-        self.image_transformer = RESNET_TRANSFORM
+        self.image_transformer = None
         self.building_transformer = BuildingMetadataTransformer()
         self.batch_size = batch_size
         self.num_workers = num_workers
@@ -92,7 +99,10 @@ class BuildingDataModule(L.LightningDataModule):
             print(f"filtered building_df: {len(building_df)=}")
 
         image_df = get_or_create_image_metadata(
-            self.dataset_dir, path=self.image_metadata_path
+            self.dataset_dir,
+            path=self.image_metadata_path,
+            date_fix=self.date_fix,
+            force=self.recreate_metadata,
         )
         if validated_df is not None:
             validated_year_by_bid = validated_df.set_index("building_id")[
@@ -148,7 +158,7 @@ class BuildingDataModule(L.LightningDataModule):
                 dataset_dir=self.dataset_dir,
                 image_metadata=image_df,
                 building_metadata=meta_df,
-                img_transformer=self.image_transformer,
+                img_resize=self.image_size,
                 building_transformer=self.building_transformer,
                 buffer_size=self.buffer_size,
                 add_polygon_mask=self.add_polygon_mask,

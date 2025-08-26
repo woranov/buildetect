@@ -154,6 +154,7 @@ def to_date(
 def _get_image_metadata(
     building_data_path: Path = DEFAULT_DATASET_DIR / "dataset.csv",
     images_dir: Path = DEFAULT_DATASET_DIR / "images",
+    date_fix: str = DATE_VALID_MONTH_DAY_REPLACEMENT,
 ) -> pd.DataFrame:
     building_df = pd.read_csv(building_data_path).rename(
         columns={
@@ -214,12 +215,14 @@ def _get_image_metadata(
     building_years_as_dates = building_years.map(
         lambda x: f"{x}-{DATE_VALID_MONTH_DAY_REPLACEMENT}"
     )
+    imgs_dates_str = imgs_df["date"].map(functools.partial(to_valid_date_str, replacement=date_fix))
+    imgs_dates = imgs_dates_str.map(functools.partial(to_date, replacement=date_fix))
     imgs_df = imgs_df.assign(
         construction_year=imgs_df["building_id"].map(building_years),
         date=imgs_df["date"],
-        date_valid=imgs_df["date"].map(to_valid_date_str),
+        date_valid=imgs_dates_str,
         is_constructed=(
-            imgs_df["date"].map(to_valid_date_str) >= imgs_df["building_id"].map(building_years_as_dates)
+            imgs_dates_str >= imgs_df["building_id"].map(building_years_as_dates)
         ),
         polygon=imgs_df["building_id"].map(building_polygons),
     )
@@ -238,9 +241,6 @@ def _get_image_metadata(
         total_days = get_total_days_in_year(date)
         return date.dayofyear / total_days
 
-    imgs_dates = imgs_df["date"].map(
-        lambda x: to_date(x, replacement=DATE_VALID_MONTH_DAY_MID_YEAR_REPLACEMENT)
-    )
     calc_confidence_mask = imgs_dates.dt.year == imgs_df["construction_year"]
     imgs_df.loc[calc_confidence_mask, "is_constructed_confidence"] = imgs_dates[
         calc_confidence_mask
@@ -393,6 +393,7 @@ class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
 
 def get_or_create_image_metadata(
     dataset_dir: Path = DEFAULT_DATASET_DIR,
+    date_fix: str = DATE_VALID_MONTH_DAY_REPLACEMENT,
     path: Path | None = None,
     force: bool = False,
 ) -> pd.DataFrame:
@@ -406,6 +407,7 @@ def get_or_create_image_metadata(
         metadata = _get_image_metadata(
             building_data_path=dataset_dir / "dataset.csv",
             images_dir=dataset_dir / "images",
+            date_fix=date_fix,
         )
         metadata.to_parquet(path)
         logger.info(f"saved image metadata to {path}")

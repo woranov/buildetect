@@ -6,15 +6,13 @@ from typing import NamedTuple, Self, TypeAlias, cast
 
 import pandas as pd
 import torch
-from torch.utils.data import Dataset, ConcatDataset
+from torch.utils.data import ConcatDataset, Dataset
 from tqdm.auto import tqdm
 
 from buildetect.data import (
     DEFAULT_DATASET_DIR,
     BuildingImageData,
-    BuildingImageDataset,
     BuildingImageSequenceBatch,
-    BuildingImageSequenceDataset,
     make_dataloader,
 )
 from buildetect.evaluation.classification_metrics import BuildingEvaluationMetrics
@@ -260,9 +258,7 @@ def evaluate_classifier(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Evaluate image sequence classifier")
     parser.add_argument(
-        "checkpoint_path",
-        type=str,
-        help="Path to the model checkpoint"
+        "checkpoint_path", type=str, help="Path to the model checkpoint"
     )
     parser.add_argument(
         "--dataset-dir",
@@ -276,6 +272,12 @@ def main() -> int:
         help="Whether to load images via zip file",
     )
     parser.add_argument(
+        "--img-size",
+        type=int,
+        default=224,
+        help="Image size (default: 224)",
+    )
+    parser.add_argument(
         "--annotations-path",
         type=str,
         default=None,
@@ -284,7 +286,7 @@ def main() -> int:
     parser.add_argument(
         "--no-polygon-mask",
         action="store_true",
-        help="Whether the model was trained without a fourth channel"
+        help="Whether the model was trained without a fourth channel",
     )
     parser.add_argument(
         "--name",
@@ -306,6 +308,7 @@ def main() -> int:
     data = BuildingDataModule(
         dataset_dir=args.dataset_dir,
         load_imgs_via_zip=args.load_imgs_via_zip,
+        image_size=args.img_size,
         validated_annotations_path=args.annotations_path,
         add_polygon_mask=not args.no_polygon_mask,
     )
@@ -320,11 +323,13 @@ def main() -> int:
     if not checkpoint_path.exists():
         raise FileNotFoundError(f"Checkpoint path {checkpoint_path} does not exist.")
 
-
     model = LightningImageSequenceClassifier.load_from_checkpoint(checkpoint_path)
-    model_name = args.name or (
-        # .../lightning_logs/version_74/checkpoints/epoch=8-step=10485.ckpt
-        checkpoint_path.parts[-3]
+    model_name = (
+        args.name
+        or (
+            # .../lightning_logs/version_74/checkpoints/epoch=8-step=10485.ckpt
+            checkpoint_path.parts[-3]
+        )
     )
 
     evaluation = evaluate_classifier(model=model, dataset=dataset_trimmed)

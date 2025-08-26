@@ -194,7 +194,8 @@ class ImageFeatureExtractor(nn.Module):
 
         self.age_emb = nn.Linear(1, 32)
 
-        lstm_input_dim = self.cnn_output_dim + 32
+        # lstm_input_dim = self.cnn_output_dim + 32
+        lstm_input_dim = self.cnn_output_dim
 
         self.lstm_output_dim = (
             lstm_hidden_dim * 2 if lstm_bidirectional else lstm_hidden_dim
@@ -236,9 +237,9 @@ class ImageFeatureExtractor(nn.Module):
         cnn_out_features = self.cnn(cnn_in)
         cnn_out_flat = torch.flatten(cnn_out_features, 1)
 
-        age_emb = self.age_emb(img_age_batch.unsqueeze(-1))
+        # age_emb = self.age_emb(img_age_batch.unsqueeze(-1))
         lstm_in = cnn_out_flat.view(batch_size, seq_len, self.cnn_output_dim)
-        lstm_in = torch.cat((lstm_in, age_emb), dim=-1)
+        # lstm_in = torch.cat((lstm_in, age_emb), dim=-1)
 
         lengths_cpu = lengths.cpu()
 
