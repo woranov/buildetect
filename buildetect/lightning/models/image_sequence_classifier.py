@@ -13,7 +13,6 @@ from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 from buildetect.data import BuildingImageSequenceBatch, BuildingImageSequenceDataset
 from buildetect.evaluation.classification_metrics import BuildingEvaluationMetrics
 from buildetect.lightning.data.building_data import BuildingDataModule
-from buildetect.models.hybrid_loss import HybridFirstEventLoss
 from buildetect.models.image_feature_extractor import ImageFeatureExtractor
 
 logger = logging.getLogger(__name__)
@@ -41,8 +40,6 @@ class LightningImageSequenceClassifier(L.LightningModule):
         use_soft_labels: bool = False,
         lr: float = 1e-4,
         weight_decay: float = 1e-5,
-        use_hybrid_loss: bool = False,
-        hybrid_loss_lambda: float = 0.5,
     ):
         super().__init__()
         self.save_hyperparameters()
@@ -50,8 +47,6 @@ class LightningImageSequenceClassifier(L.LightningModule):
         self.lr = lr
         self.weight_decay = weight_decay
         self.use_soft_labels = use_soft_labels
-        self.use_hybrid_loss = use_hybrid_loss
-        self.hybrid_loss_lambda = hybrid_loss_lambda
 
         self.feature_model = (
             ImageFeatureExtractor() if feature_model is None else feature_model
@@ -62,16 +57,7 @@ class LightningImageSequenceClassifier(L.LightningModule):
             nn.Linear(self.feature_model.lstm_output_dim, 1),
         )
 
-        self.item_loss = nn.BCEWithLogitsLoss(reduction="mean", pos_weight=torch.tensor(1.0))
-        if use_hybrid_loss:
-            self.loss = HybridFirstEventLoss(
-                item_loss=self.item_loss,
-                reg_loss=nn.HuberLoss(reduction="mean"),
-                lam=self.hybrid_loss_lambda,
-                normalize=True,
-            )
-        else:
-            self.loss = self.item_loss
+        self.loss = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(1.0))
 
         self.update_metrics_every = 10
 
@@ -89,7 +75,19 @@ class LightningImageSequenceClassifier(L.LightningModule):
         assert isinstance(dataloader.dataset, BuildingImageSequenceDataset)
 
         loss_pos_weight = get_loss_pos_weight(dataloader.dataset.image_metadata)
-        self.item_loss.pos_weight = loss_pos_weight
+        self.loss.pos_weight = loss_pos_weight.to(self.device)
+
+    def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        data = self.trainer.datamodule
+        if isinstance(data, BuildingDataModule):
+            checkpoint["building_splits"] = data.split_ids
+            checkpoint["image_data_settings"] = {
+                "image_size": data.image_size,
+                "buffer_size": data.buffer_size,
+                "validated_annotations_path": (
+                    str(data.validated_annotations_path) if data.validated_annotations_path else None
+                ),
+            }
 
     def forward(
         self,
@@ -116,32 +114,23 @@ class LightningImageSequenceClassifier(L.LightningModule):
         outputs = self.forward(images, img_ages, lengths)
         outputs = outputs.squeeze(-1)  # [B, T]
 
-        if isinstance(self.loss, HybridFirstEventLoss):
-            # hybrid loss needs padded [B, T] + lengths
-            loss = self.loss(outputs, targets, lengths)
-            output_probs = torch.sigmoid(outputs)  # [B, T]
+        packed_outputs = pack_padded_sequence(
+            outputs, lengths.cpu(), batch_first=True, enforce_sorted=False
+        )
+        packed_targets = pack_padded_sequence(
+            targets, lengths.cpu(), batch_first=True, enforce_sorted=False
+        )
+        masked_outputs = packed_outputs.data
+        masked_targets = packed_targets.data
 
-            preds = (output_probs > 0.5).int()
-            targets_out = targets
-        else:
-            # item loss works fine on packed data
-            packed_outputs = pack_padded_sequence(
-                outputs, lengths.cpu(), batch_first=True, enforce_sorted=False
-            )
-            packed_targets = pack_padded_sequence(
-                targets, lengths.cpu(), batch_first=True, enforce_sorted=False
-            )
-            masked_outputs = packed_outputs.data
-            masked_targets = packed_targets.data
+        loss = self.loss(masked_outputs, masked_targets)
 
-            loss = self.loss(masked_outputs, masked_targets)
+        # restore for metrics
+        output_probs, _ = pad_packed_sequence(packed_outputs, batch_first=True)
+        output_probs = torch.sigmoid(output_probs)  # [B, T]
 
-            # restore for metrics
-            output_probs, _ = pad_packed_sequence(packed_outputs, batch_first=True)
-            output_probs = torch.sigmoid(output_probs)  # [B, T]
-
-            preds = (torch.sigmoid(masked_outputs) > 0.5).int()
-            targets_out = masked_targets
+        preds = (torch.sigmoid(masked_outputs) > 0.5).int()
+        targets_out = masked_targets
 
         # metrics
         if stage == "train":
@@ -235,12 +224,14 @@ class LightningImageSequenceClassifier(L.LightningModule):
         self,
         file_path: str | Path | BytesIO | None = None,
         input_sample: Any | None = None,
-        image_channels: int = 4,
+        image_channels: int | None = None,
+        image_size: int = 224,
         **kwargs: Any,
     ) -> None:
         if input_sample is None:
+            image_channels = image_channels or self.feature_model.config["input_channels"]
             input_sample = (
-                torch.randn(1, 3, image_channels, 224, 224),
+                torch.randn(1, 3, image_channels, image_size, image_size),
                 torch.randn(1, 3),
                 torch.tensor([3]),
             )
@@ -284,6 +275,8 @@ def cli():
 def export():
     import argparse
 
+    from buildetect.evaluation.classifier_evaluation import restore_classifier
+
     parser = argparse.ArgumentParser(
         description="Export the LightningImageSequenceClassifier model to ONNX format."
     )
@@ -304,8 +297,10 @@ def export():
     else:
         dest = checkpoint_path.parent / "model.onnx"
 
-    model = LightningImageSequenceClassifier.load_from_checkpoint(checkpoint_path)
-    model.to_onnx(dest)
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    model = restore_classifier(checkpoint)
+    image_size = checkpoint.get("image_data_settings", {}).get("image_size", 224)
+    model.to_onnx(dest, image_size=image_size)
 
     logger.info(f"Model exported to {dest}")
 

@@ -8,6 +8,28 @@ import torchvision.models as models
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 
+def add_mask_input(conv: nn.Conv2d) -> nn.Conv2d:
+    """Extend an RGB stem while preserving its predictions at initialization."""
+    extended = nn.Conv2d(
+        4,
+        conv.out_channels,
+        conv.kernel_size,
+        stride=conv.stride,
+        padding=conv.padding,
+        dilation=conv.dilation,
+        bias=conv.bias is not None,
+        padding_mode=conv.padding_mode,
+        device=conv.weight.device,
+        dtype=conv.weight.dtype,
+    )
+    with torch.no_grad():
+        extended.weight[:, :3].copy_(conv.weight)
+        extended.weight[:, 3].zero_()
+        if extended.bias is not None and conv.bias is not None:
+            extended.bias.copy_(conv.bias)
+    return extended
+
+
 def load_moco_encoder_weights():
     """Load MoCo encoder weights from Zenodo.
 
@@ -33,13 +55,15 @@ def load_moco_encoder_weights():
 class ImageSequenceModelConfig(TypedDict):
     reverse_chronological_order: bool
     pretrained_cnn: Literal["resnet18", "resnet34", "resnet50", "custom"]
-    pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str
+    pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str | None
+    input_channels: Literal[3, 4]
     cnn_trainable_layers: int
     dropout: float
     lstm_hidden_dim: int
     lstm_layers: int
     lstm_bidirectional: bool
     lstm_type: Literal["LSTM", "GRU"]
+    use_image_age: bool
 
 
 class SimpleFeatureCNN(nn.Module):
@@ -80,7 +104,7 @@ class ImageFeatureExtractor(nn.Module):
         pretrained_cnn: Literal[
             "resnet18", "resnet34", "resnet50", "custom"
         ] = "resnet18",
-        pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str = "DEFAULT",
+        pretrained_cnn_weights: Literal["DEFAULT", "MOCO"] | str | None = "DEFAULT",
         cnn_trainable_layers: int = 2,
         input_channels: Literal[3, 4] = 4,
         dropout: float = 0.3,
@@ -88,6 +112,7 @@ class ImageFeatureExtractor(nn.Module):
         lstm_layers: int = 1,
         lstm_bidirectional: bool = True,
         lstm_type: Literal["LSTM", "GRU"] = "LSTM",
+        use_image_age: bool = False,
     ):
         super().__init__()
 
@@ -95,12 +120,14 @@ class ImageFeatureExtractor(nn.Module):
             "reverse_chronological_order": reverse_chronological_order,
             "pretrained_cnn": pretrained_cnn,
             "pretrained_cnn_weights": pretrained_cnn_weights,
+            "input_channels": input_channels,
             "cnn_trainable_layers": cnn_trainable_layers,
             "dropout": dropout,
             "lstm_hidden_dim": lstm_hidden_dim,
             "lstm_layers": lstm_layers,
             "lstm_bidirectional": lstm_bidirectional,
             "lstm_type": lstm_type,
+            "use_image_age": use_image_age,
         }
 
         self.reverse_chronological_order = reverse_chronological_order
@@ -109,18 +136,18 @@ class ImageFeatureExtractor(nn.Module):
             if pretrained_cnn_weights == "MOCO":
                 raise ValueError("MOCO only supported for resnet50")
 
-            weights = models.ResNet18_Weights[pretrained_cnn_weights]
+            weights = models.ResNet18_Weights[pretrained_cnn_weights] if pretrained_cnn_weights else None
             cnn = models.resnet18(weights=weights)
             self.cnn_output_dim = cnn.fc.in_features  # 512 for ResNet18
         elif pretrained_cnn == "resnet34":
             if pretrained_cnn_weights == "MOCO":
                 raise ValueError("MOCO only supported for resnet50")
 
-            weights = models.ResNet34_Weights[pretrained_cnn_weights]
+            weights = models.ResNet34_Weights[pretrained_cnn_weights] if pretrained_cnn_weights else None
             cnn = models.resnet34(weights=weights)
             self.cnn_output_dim = cnn.fc.in_features
         elif pretrained_cnn == "resnet50":
-            if pretrained_cnn_weights != "MOCO":
+            if pretrained_cnn_weights and pretrained_cnn_weights != "MOCO":
                 weights = models.ResNet50_Weights[pretrained_cnn_weights]
                 cnn = models.resnet50(weights=weights)
             else:
@@ -129,7 +156,7 @@ class ImageFeatureExtractor(nn.Module):
             self.cnn_output_dim = cnn.fc.in_features  # 2048 for ResNet50
 
         elif pretrained_cnn == "custom":
-            if pretrained_cnn_weights != "DEFAULT":
+            if pretrained_cnn_weights not in (None, "DEFAULT"):
                 raise ValueError("Custom CNN does not support pretrained weights")
 
             cnn = SimpleFeatureCNN(input_channels=input_channels)
@@ -154,19 +181,7 @@ class ImageFeatureExtractor(nn.Module):
             cnn.fc = nn.Identity()  # type: ignore
 
             if input_channels == 4:
-                old_conv = cnn.conv1
-
-                cnn.conv1 = nn.Conv2d(
-                    in_channels=4,
-                    out_channels=old_conv.out_channels,
-                    kernel_size=old_conv.kernel_size,  # type: ignore
-                    stride=old_conv.stride,  # type: ignore
-                    padding=old_conv.padding,  # type: ignore
-                    bias=old_conv.bias is not None,
-                )
-
-                with torch.no_grad():
-                    cnn.conv1.weight[:, :3] = old_conv.weight
+                cnn.conv1 = add_mask_input(cnn.conv1)
 
         self.cnn = cnn
 
@@ -192,10 +207,12 @@ class ImageFeatureExtractor(nn.Module):
                 for param in layer.parameters():
                     param.requires_grad = True
 
-        self.age_emb = nn.Linear(1, 32)
+            if input_channels == 4:
+                self.cnn.conv1.requires_grad_(True)
 
-        # lstm_input_dim = self.cnn_output_dim + 32
-        lstm_input_dim = self.cnn_output_dim
+        self.age_emb = nn.Linear(1, 32)
+        self.use_image_age = use_image_age
+        lstm_input_dim = self.cnn_output_dim + (self.age_emb.out_features if use_image_age else 0)
 
         self.lstm_output_dim = (
             lstm_hidden_dim * 2 if lstm_bidirectional else lstm_hidden_dim
@@ -226,10 +243,6 @@ class ImageFeatureExtractor(nn.Module):
         img_age_batch: torch.Tensor,
         lengths: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.reverse_chronological_order:
-            # start with most recent image
-            img_batch = torch.flip(img_batch, dims=[1])
-
         batch_size, seq_len, C, H, W = img_batch.shape
 
         # reshape to (batch_size * seq_len, C, H, W) to process all images in the batch
@@ -237,9 +250,18 @@ class ImageFeatureExtractor(nn.Module):
         cnn_out_features = self.cnn(cnn_in)
         cnn_out_flat = torch.flatten(cnn_out_features, 1)
 
-        # age_emb = self.age_emb(img_age_batch.unsqueeze(-1))
         lstm_in = cnn_out_flat.view(batch_size, seq_len, self.cnn_output_dim)
-        # lstm_in = torch.cat((lstm_in, age_emb), dim=-1)
+        if self.use_image_age:
+            age_features = self.age_emb(img_age_batch.unsqueeze(-1))
+            lstm_in = torch.cat((lstm_in, age_features), dim=-1)
+
+        if self.reverse_chronological_order:
+            positions = torch.arange(seq_len, device=img_batch.device)
+            valid_lengths = lengths.to(img_batch.device).unsqueeze(1)
+            reverse_index = torch.where(
+                positions < valid_lengths, valid_lengths - 1 - positions, positions
+            )
+            lstm_in = lstm_in.gather(1, reverse_index.unsqueeze(-1).expand_as(lstm_in))
 
         lengths_cpu = lengths.cpu()
 
@@ -262,7 +284,7 @@ class ImageFeatureExtractor(nn.Module):
         )
 
         if self.reverse_chronological_order:
-            lstm_out = torch.flip(lstm_out, dims=[1])
+            lstm_out = lstm_out.gather(1, reverse_index.unsqueeze(-1).expand_as(lstm_out))
 
         return lstm_out, h_n
 

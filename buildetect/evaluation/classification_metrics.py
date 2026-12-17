@@ -183,7 +183,10 @@ class ConstructionYearRMSE(Metric):
         self.add_state("total", default=torch.tensor(0), dist_reduce_fx="sum")
 
     def update(self, batch: BuildingImageSequenceBatch, predictions: torch.Tensor):
+        eligible = batch.get("construction_year_eligible")
         for batch_idx in range(len(batch["building_id"])):
+            if eligible is not None and not eligible[batch_idx]:
+                continue
             seq_len = int(batch["lengths"][batch_idx].item())
 
             sequence_predictions = predictions[batch_idx][:seq_len]
@@ -204,7 +207,7 @@ class ConstructionYearRMSE(Metric):
 
     def compute(self):
         if self.total == 0:
-            return torch.tensor(0.0)
+            return self.sum_squared_error.new_tensor(float("nan"))
         return torch.sqrt(torch.div(self.sum_squared_error, self.total))
 
 
@@ -252,9 +255,10 @@ class FirstConstructionIndexOffset(Metric):
 class TorchMetricsAdapter:
     """Adapter to make standard torchmetrics work with our BuildingImageData signature."""
 
-    def __init__(self, metric: torchmetrics.Metric, name: str | None = None):
+    def __init__(self, metric: torchmetrics.Metric, name: str | None = None, *, hard_labels: bool = False):
         self.metric = metric
         self.name = name or metric.__class__.__name__
+        self.hard_labels = hard_labels
 
     def reset(self):
         self.metric.reset()
@@ -272,13 +276,11 @@ class TorchMetricsAdapter:
             targets_list.extend(sequence_is_constructed.tolist())
             predictions_list.extend(sequence_predictions.tolist())
 
-        targets = torch.tensor(targets_list, dtype=torch.bool)
+        targets = torch.tensor(targets_list, dtype=torch.long)
         preds = torch.tensor(predictions_list)
-
-        if hasattr(self.metric, "task") and self.metric.task == "binary":
-            self.metric.update(preds, targets.int())
-        else:
-            self.metric.update(preds, targets)
+        if self.hard_labels:
+            preds = preds.gt(0.5).long()
+        self.metric.update(preds, targets)
 
     def compute(self):
         return self.metric.compute()
@@ -314,9 +316,10 @@ class BuildingEvaluationMetrics:
                     ),
                     TorchMetricsAdapter(
                         torchmetrics.Accuracy(
-                            task="binary", num_classes=2, average="macro"
+                            task="multiclass", num_classes=2, average="macro"
                         ),
                         name="BinaryAccuracyMacro",
+                        hard_labels=True,
                     ),
                     TorchMetricsAdapter(
                         torchmetrics.Precision(task="binary", num_classes=2),

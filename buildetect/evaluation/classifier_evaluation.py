@@ -1,4 +1,5 @@
 import argparse
+import json
 from collections.abc import Iterator
 from pathlib import Path
 from pprint import pprint
@@ -15,29 +16,30 @@ from buildetect.data import (
     BuildingImageSequenceBatch,
     make_dataloader,
 )
-from buildetect.evaluation.classification_metrics import BuildingEvaluationMetrics
+from buildetect.evaluation.predictions import (
+    THRESHOLD,
+    read_split_manifest,
+    score_predictions,
+)
 from buildetect.lightning.data.building_data import BuildingDataModule
 from buildetect.lightning.models.image_sequence_classifier import (
     LightningImageSequenceClassifier,
 )
-from buildetect.model import ImageSequenceClassifier
-from buildetect.preprocess import to_date
+from buildetect.models.image_feature_extractor import ImageFeatureExtractor
 
 DatasetT: TypeAlias = Dataset[list[BuildingImageData]]
 
 
 class Evaluation(NamedTuple):
-    metrics: BuildingEvaluationMetrics
+    metrics: dict[str, float | int]
     building_predictions: pd.DataFrame
     image_predictions: pd.DataFrame
 
-    def export(self, export_dir: Path, model_name: str) -> None:
+    def export(self, export_dir: Path, model_name: str, *, provenance: dict | None = None) -> None:
         model_export_dir = export_dir / model_name
         model_export_dir.mkdir(parents=True, exist_ok=True)
 
-        metrics_df = pd.DataFrame(self.metrics.compute(), index=[model_name]).astype(
-            float
-        )
+        metrics_df = pd.DataFrame(self.metrics, index=[model_name])
         metrics_df.index.name = "model"
         metrics_df.to_csv(model_export_dir / "metrics.csv")
 
@@ -61,6 +63,10 @@ class Evaluation(NamedTuple):
         image_predictions_with_model.to_csv(
             model_export_dir / "image_predictions.csv", index=False
         )
+        if provenance is not None:
+            (model_export_dir / "provenance.json").write_text(
+                json.dumps(provenance, indent=2) + "\n"
+            )
 
 
 class EvaluationExport(NamedTuple):
@@ -72,10 +78,10 @@ class EvaluationExport(NamedTuple):
     def load(cls: type[Self], path: Path) -> Self:
         metrics = pd.read_csv(path / "metrics.csv", index_col=0)
         building_predictions = pd.read_csv(
-            path / "building_predictions.csv", index_col="building_id"
+            path / "building_predictions.csv", index_col="building_id", dtype={"building_id": str}
         )
         image_predictions = pd.read_csv(
-            path / "image_predictions.csv", index_col="building_id"
+            path / "image_predictions.csv", index_col="building_id", dtype={"building_id": str}
         )
 
         return cls(
@@ -102,157 +108,83 @@ class EvaluationExport(NamedTuple):
 
 
 def evaluate_classifier(
-    model: LightningImageSequenceClassifier | ImageSequenceClassifier,
+    model: LightningImageSequenceClassifier,
     dataset: DatasetT,
-    batch_size: int = 32,
-    num_workers: int = 2,
+    batch_size: int = 4,
+    num_workers: int = 0,
+    device: str = "cpu",
 ) -> Evaluation:
-    dataloader = make_dataloader(
-        dataset,
-        batch_size=batch_size,
-        num_workers=num_workers,
-    )
-
-    individual_predictions = []
-    "cols: building_id, construction_year, img_filename, img_date, is_constructed, pred_label, pred_prob"
-    building_predictions = []
-    "cols: building_id, construction_year, true_img_date, pred_img_date, pred_prob, is_correct, offset_img_idx, offset_img_idx_abs, error_construction_year, error_construction_year_abs, error_first_img_date"
-
-    metrics = BuildingEvaluationMetrics()
-
-    def forward(
-        img_batch: torch.Tensor, img_age_batch: torch.Tensor, lengths: torch.Tensor
-    ) -> torch.Tensor:
-        if isinstance(model, LightningImageSequenceClassifier):
-            return model.forward(img_batch, img_age_batch, lengths)
-
-        return model.forward(img_batch)
-
-    model.eval()
-    with torch.no_grad():
-        for batch in tqdm(dataloader):
+    loader = make_dataloader(dataset, batch_size=batch_size, num_workers=num_workers)
+    model = model.eval().to(device)
+    frames = []
+    with torch.inference_mode():
+        for batch in tqdm(loader, desc="Scoring buildings"):
             batch = cast(BuildingImageSequenceBatch, batch)
-            images = batch["image"]
-            img_ages = batch["img_age_norm"]
-            targets = batch["is_constructed"].float()
             lengths = batch["lengths"]
-            outputs = forward(images, img_ages, lengths)
-
-            outputs = outputs.squeeze(-1)  # [batch_size, seq_len]
-            lengths_cpu = lengths.cpu()
-
-            output_probs = torch.sigmoid(outputs)
-            output_labels = (output_probs > 0.5).int()
-
-            metrics.update(batch, output_probs)
-
-            for i in range(len(batch["building_id"])):
-                seq_len = int(lengths_cpu[i].item())
-
-                building_id = batch["building_id"][i]
-                construction_year = batch["construction_year"][i].item()
-                img_filenames = batch["filename"][i][:seq_len]
-                img_dates = batch["date"][i][:seq_len]
-                is_constructed = targets[i][:seq_len].cpu().numpy()
-                pred_labels = output_labels[i][:seq_len].cpu().numpy()
-                pred_probs = output_probs[i][:seq_len].cpu().numpy()
-
-                for j in range(seq_len):
-                    individual_predictions.append(
-                        {
-                            "building_id": building_id,
-                            "construction_year": construction_year,
-                            "img_filename": img_filenames[j],
-                            "img_date": img_dates[j],
-                            "is_constructed": bool(is_constructed[j]),
-                            "pred_label": int(pred_labels[j]),
-                            "pred_prob": float(pred_probs[j]),
-                        }
-                    )
-
-                seq_targets = targets[i][:seq_len]
-                seq_output_labels = output_labels[i][:seq_len]
-                seq_output_probs = output_probs[i][:seq_len]
-                seq_dates = batch["date"][i][:seq_len]
-
-                predicted_img_idx = None
-                predicted_img_date = None
-
-                true_img_idx = None
-                true_img_date = None
-
-                try:
-                    predicted_img_indices = seq_output_labels.nonzero(as_tuple=False)[
-                        :, 0
-                    ]
-                    if len(predicted_img_indices) > 0:
-                        predicted_img_idx = int(predicted_img_indices[0].item())
-                        predicted_img_date = to_date(seq_dates[predicted_img_idx])
-                    else:
-                        predicted_img_date = None
-                except (IndexError, RuntimeError):
-                    pass
-
-                try:
-                    true_img_indices = seq_targets.nonzero(as_tuple=False)[:, 0]
-                    if len(true_img_indices) > 0:
-                        true_img_idx = int(true_img_indices[0].item())
-                        true_img_date = to_date(seq_dates[true_img_idx])
-                    else:
-                        true_img_date = None
-                except (IndexError, RuntimeError):
-                    pass
-
-                building_predictions.append(
-                    {
-                        "building_id": batch["building_id"][i],
+            logits = model(
+                batch["image"].to(device), batch["img_age_norm"].to(device), lengths
+            )
+            probabilities = logits.squeeze(-1).sigmoid().cpu()
+            for i, building_id in enumerate(batch["building_id"]):
+                count = int(lengths[i])
+                for j in range(count):
+                    probability = probabilities[i, j].item()
+                    frames.append({
+                        "building_id": building_id,
                         "construction_year": batch["construction_year"][i].item(),
-                        "true_img_date": true_img_date,
-                        "pred_img_date": predicted_img_date,
-                        "true_img_idx": true_img_idx,
-                        "pred_img_idx": predicted_img_idx,
-                        "pred_prob": seq_output_probs.cpu().numpy()[predicted_img_idx]
-                        if predicted_img_idx is not None
-                        else None,
-                    }
-                )
+                        "construction_year_eligible": batch["construction_year_eligible"][i].item(),
+                        "img_filename": batch["filename"][i][j],
+                        "img_date": batch["date"][i][j],
+                        "is_constructed": bool(batch["is_constructed"][i, j]),
+                        "pred_prob": probability,
+                    })
+    return evaluate_frame_predictions(pd.DataFrame.from_records(frames))
 
-    individual_predictions_df = pd.DataFrame(individual_predictions)
-    building_predictions_df = pd.DataFrame(building_predictions)
-    building_predictions_df["is_correct"] = (
-        building_predictions_df["pred_img_date"]
-        == building_predictions_df["true_img_date"]
-    )
-    building_predictions_df["offset_img_idx"] = (
-        building_predictions_df["pred_img_idx"]
-        - building_predictions_df["true_img_idx"]
-    )
-    building_predictions_df["offset_img_idx_abs"] = building_predictions_df[
-        "offset_img_idx"
-    ].abs()
-    building_predictions_df["construction_year_as_date"] = building_predictions_df[
-        "construction_year"
-    ].map(lambda x: pd.to_datetime(f"{x}-07-02"))
-    building_predictions_df["error_construction_year"] = (
-        building_predictions_df["construction_year_as_date"]
-        - building_predictions_df["pred_img_date"]
-    )
-    building_predictions_df["error_construction_year_abs"] = building_predictions_df[
-        "error_construction_year"
-    ].abs()
-    building_predictions_df["error_first_img_date"] = (
-        building_predictions_df["true_img_date"]
-        - building_predictions_df["pred_img_date"]
-    )
-    building_predictions_df["error_first_img_date_abs"] = building_predictions_df[
-        "error_first_img_date"
-    ].abs()
 
-    return Evaluation(
-        metrics=metrics,
-        building_predictions=building_predictions_df,
-        image_predictions=individual_predictions_df,
+def evaluate_frame_predictions(
+    frames: pd.DataFrame, *, threshold: float = THRESHOLD
+) -> Evaluation:
+    scores, buildings = score_predictions(frames, threshold=threshold)
+    frames = frames.assign(pred_label=frames["pred_prob"].gt(threshold).astype(int))
+    return Evaluation(scores, buildings, frames)
+
+
+def restore_classifier(checkpoint: dict) -> LightningImageSequenceClassifier:
+    state = checkpoint["state_dict"]
+    if "feature_model.lstm.weight_ih_l0" not in state:
+        raise ValueError("This is not a Lightning image sequence classifier checkpoint.")
+    parameters = checkpoint.get("hyper_parameters", {})
+    feature = parameters.get("feature_model")
+    if isinstance(feature, ImageFeatureExtractor):
+        config = dict(feature.config)
+    elif isinstance(feature, dict):
+        config = dict(feature["init_args"])
+    else:
+        config = {}
+    config["pretrained_cnn_weights"] = None
+    custom = config.get("pretrained_cnn") == "custom"
+    conv_weight = state["feature_model.cnn.conv1.weight"]
+    config["input_channels"] = conv_weight.shape[1]
+    cnn_features = (
+        state["feature_model.cnn.fc.weight"].shape[0] if custom else
+        2048 if config.get("pretrained_cnn") == "resnet50" else 512
     )
+    config["use_image_age"] = state["feature_model.lstm.weight_ih_l0"].shape[1] > cnn_features
+    model = LightningImageSequenceClassifier(
+        feature_model=ImageFeatureExtractor(**config),
+        **{
+            key: parameters[key]
+            for key in ("use_soft_labels", "lr", "weight_decay")
+            if key in parameters
+        },
+    )
+    # Loss buffers have changed names across releases and are unused for inference.
+    prefixes = ("feature_model.", "classifier.")
+    prediction_weights = {key: value for key, value in state.items() if key.startswith(prefixes)}
+    missing, unexpected = model.load_state_dict(prediction_weights, strict=False)
+    if unexpected or any(key.startswith(prefixes) for key in missing):
+        raise ValueError(f"Checkpoint architecture mismatch. Missing={missing}, unexpected={unexpected}")
+    return model
 
 
 def main() -> int:
@@ -274,8 +206,7 @@ def main() -> int:
     parser.add_argument(
         "--img-size",
         type=int,
-        default=224,
-        help="Image size (default: 224)",
+        help="Override the checkpoint's input size. Older checkpoints default to 224.",
     )
     parser.add_argument(
         "--annotations-path",
@@ -286,8 +217,9 @@ def main() -> int:
     parser.add_argument(
         "--no-polygon-mask",
         action="store_true",
-        help="Whether the model was trained without a fourth channel",
+        help="Explicitly require a three-channel model.",
     )
+    parser.add_argument("--buffer-size", type=int, help="Override the checkpoint's crop buffer in meters.")
     parser.add_argument(
         "--name",
         type=str,
@@ -302,46 +234,92 @@ def main() -> int:
         help="Directory to save evaluation results (default: ./evaluation_results)",
     )
 
+    parser.add_argument(
+        "--split", choices=("train", "test", "validation", "all"), default="test",
+        help="Use the checkpoint's saved split. 'all' is for inspection and includes training buildings.",
+    )
+    parser.add_argument(
+        "--split-manifest", type=Path,
+        help="For older checkpoints, supply a verified CSV with building_id and split columns.",
+    )
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
-    print(args)
 
+    checkpoint_path = Path(args.checkpoint_path).resolve()
+    if not checkpoint_path.is_file():
+        parser.error(f"Checkpoint not found: {checkpoint_path}")
+    # Checkpoints saved by this repository may contain the feature model in the
+    # Lightning hyperparameters. Load only checkpoints you trust.
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    saved_splits = checkpoint.get("building_splits")
+    if args.split_manifest:
+        manifest = read_split_manifest(args.split_manifest)
+        if saved_splits and any(set(manifest.get(k, ())) != set(v) for k, v in saved_splits.items()):
+            parser.error("The supplied split manifest disagrees with the checkpoint.")
+        saved_splits = manifest
+    if args.split != "all" and not saved_splits:
+        parser.error("No original split is recorded. Provide --split-manifest or use --split all for inspection.")
+    if args.split != "all" and not saved_splits.get(args.split):
+        parser.error(f"The split manifest has no {args.split} buildings.")
+
+    settings = checkpoint.get("image_data_settings", {})
+    image_size = args.img_size or settings.get("image_size", 224)
+    buffer_size = args.buffer_size if args.buffer_size is not None else settings.get("buffer_size", 4)
+    annotations_path = args.annotations_path or settings.get("validated_annotations_path")
+    model = restore_classifier(checkpoint)
+    del checkpoint
+    add_polygon_mask = model.feature_model.config["input_channels"] == 4
+    if args.no_polygon_mask and add_polygon_mask:
+        parser.error("This checkpoint expects RGB and a polygon mask.")
     data = BuildingDataModule(
         dataset_dir=args.dataset_dir,
         load_imgs_via_zip=args.load_imgs_via_zip,
-        image_size=args.img_size,
-        validated_annotations_path=args.annotations_path,
-        add_polygon_mask=not args.no_polygon_mask,
+        image_size=image_size,
+        buffer_size=buffer_size,
+        validated_annotations_path=annotations_path,
+        add_polygon_mask=add_polygon_mask,
+        split_ids=saved_splits,
     )
-
     data.setup()
-    dataset = ConcatDataset([data.train_dataset, data.val_dataset])
+    if args.split == "train":
+        dataset = data.train_dataset
+    elif args.split == "test":
+        dataset = data.test_dataset
+    elif args.split == "validation":
+        dataset = data.val_dataset
+    else:
+        dataset = ConcatDataset([data.train_dataset, data.val_dataset, data.test_dataset])
+    if args.split != "all":
+        evaluated_ids = set(dataset.image_metadata.index.get_level_values("building_id"))
+        if evaluated_ids != set(saved_splits[args.split]):
+            parser.error("Some buildings in the specified split have no image data.")
 
-    # dataset_trimmed = Subset(dataset, range(0, 1000))
-    dataset_trimmed = dataset
-
-    checkpoint_path = Path(args.checkpoint_path).resolve()
-    if not checkpoint_path.exists():
-        raise FileNotFoundError(f"Checkpoint path {checkpoint_path} does not exist.")
-
-    model = LightningImageSequenceClassifier.load_from_checkpoint(checkpoint_path)
-    model_name = (
-        args.name
-        or (
-            # .../lightning_logs/version_74/checkpoints/epoch=8-step=10485.ckpt
-            checkpoint_path.parts[-3]
-        )
+    model_name = args.name or (
+        checkpoint_path.parent.parent.name
+        if checkpoint_path.parent.name == "checkpoints" else checkpoint_path.stem
     )
-
-    evaluation = evaluate_classifier(model=model, dataset=dataset_trimmed)
-
+    if args.split != "all" and not args.name:
+        model_name += f"-{args.split}"
+    evaluation = evaluate_classifier(
+        model, dataset, batch_size=args.batch_size, num_workers=args.num_workers, device=args.device,
+    )
     evaluation.export(
         export_dir=Path(args.output_dir),
         model_name=model_name,
+        provenance={
+            "checkpoint": str(checkpoint_path),
+            "split": args.split,
+            "split_manifest": str(args.split_manifest) if args.split_manifest else None,
+            "annotations_path": annotations_path,
+            "image_size": image_size,
+            "buffer_size": buffer_size,
+            "threshold": THRESHOLD,
+        },
     )
-
     print(f"Evaluation results saved to {args.output_dir}")
-    pprint(evaluation.metrics.compute())
-
+    pprint(evaluation.metrics)
     return 0
 
 
