@@ -175,12 +175,22 @@ cython_debug/
 
 
 # Project specific
-dataset/**/*
+/dataset/
 saved_models/
-dataset/*.parquet
-dataset/*.tar.gz
 lightning_logs/
 label_tasks/
 label_exports/
 label_data/
 evaluation_results/**/image_predictions.csv
+
+# Local experiment outputs, presentations and source archives
+/evaluation_results/
+/*.pptx
+/.~lock.*#
+/*.zip
+/ids.txt
+/notes.md
+/uv.lock.bak
+
+/predictions*.parquet
+/notebooks/.ipynb_checkpoints/

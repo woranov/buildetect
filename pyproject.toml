@@ -1,7 +1,7 @@
 [project]
 name = "buildetect"
 version = "0.1.0"
-description = "Add your description here"
+description = "Estimate when buildings first appear in aerial image sequences"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
