@@ -10,7 +10,7 @@ from plotly.colors import unlabel_rgb
 from plotly.subplots import make_subplots
 from shapely import MultiPolygon, Polygon, wkt
 
-from buildetect.data import DEFAULT_DATASET_DIR
+from buildetect.preprocess import DEFAULT_DATASET_DIR, images_dir
 
 
 def rgba_change_alpha(rgba_color: str, alpha: float) -> str:
@@ -23,7 +23,7 @@ def load_building_image(
     dataset_dir: Path, building_id: str, filename: str, buffer_size: int
 ) -> Image.Image:
     return Image.open(
-        dataset_dir / "images" / str(buffer_size) / building_id / filename
+        images_dir(dataset_dir) / str(buffer_size) / building_id / filename
     )
 
 
@@ -32,13 +32,10 @@ def make_building_image_trace(image: Image.Image) -> go.Image:
 
 
 def add_first_last_constructed_columns(df: pd.DataFrame) -> pd.DataFrame:
+    groups = df.groupby(level="building_id", sort=False)["is_constructed"]
     return df.assign(
-        is_last_unconstructed_img=lambda x: x.groupby(["building_id"])[
-            "is_constructed"
-        ].transform(lambda g: ~g & (g.shift(-1, fill_value=False) != g)),
-        is_first_constructed_img=lambda x: x.groupby(["building_id"])[
-            "is_constructed"
-        ].transform(lambda g: g & (g.shift(1, fill_value=False) != g)),
+        is_last_unconstructed_img=~df.is_constructed & groups.shift(-1, fill_value=False),
+        is_first_constructed_img=df.is_constructed & ~groups.shift(1, fill_value=False),
     )
 
 
@@ -49,6 +46,8 @@ def make_geometry_outline_traces(
     fill_color_rgba: str = "rgba(255, 0, 0, 0.2)",
     outline_width: int = 2,
 ) -> list[go.Scatter]:
+    if pd.isna(geometry_wkt) or not geometry_wkt:
+        return []
     geom = wkt.loads(geometry_wkt)
 
     xmin, ymin, xmax, ymax = geom.bounds
@@ -109,7 +108,7 @@ def make_geometry_outline_traces(
 def plot_building_image_grid(
     building_id: str,
     data: pd.DataFrame,
-    buffers: Collection[int] = (0, 2, 4),
+    buffers: Collection[int] = (4,),
     start_date: str | None = None,
     end_date: str | None = None,
     fill_color_rgba: str = "rgba(255, 0, 0, 0.2)",
@@ -209,7 +208,7 @@ def plot_building_image_grid(
 def plot_building_image_latest(
     building_id: str,
     data: pd.DataFrame,
-    buffer_size: int = 2,
+    buffer_size: int = 4,
     fill_color_rgba: str = "rgba(255, 0, 0, 0.2)",
     outline_width: int = 2,
 ) -> go.Figure:
@@ -249,7 +248,7 @@ def plot_building_image_latest(
 def plot_building_image_timeline(
     building_id: str,
     data: pd.DataFrame,
-    buffer_size: int = 2,
+    buffer_size: int = 4,
     fill_color_rgba: str = "rgba(255, 0, 0, 0.2)",
     outline_width: int = 2,
 ) -> go.Figure:

@@ -1,7 +1,6 @@
 import functools
 from io import BytesIO
 from typing import TypedDict
-from warnings import warn
 
 import numpy as np
 import pandas as pd
@@ -17,15 +16,6 @@ YEAR_NORM_MIN = 1900
 YEAR_NORM_MAX = 2050
 
 DATE_VALID_MONTH_DAY_REPLACEMENT = "01-01"
-
-
-RESNET_TRANSFORM = T.Compose(
-    [
-        T.Resize((224, 224)),
-        T.ToTensor(),
-        T.Normalize(mean=[0.485, 0.456, 0.406, 0.5], std=[0.229, 0.224, 0.225, 0.5]),
-    ]
-)
 
 
 def scale_year(year):
@@ -150,44 +140,53 @@ class PredictInputBatch(TypedDict):
     data: list[pd.DataFrame]
 
 
-def preprocess_batch(data: pd.DataFrame) -> PredictInputBatch:
+def preprocess_batch(
+    data: pd.DataFrame, *, image_size: tuple[int, int] = (224, 224), input_channels: int = 4
+) -> PredictInputBatch:
+    transform = T.Compose([
+        T.Resize(image_size),
+        T.ToTensor(),
+        T.Normalize(
+            mean=[0.485, 0.456, 0.406, 0.5][:input_channels],
+            std=[0.229, 0.224, 0.225, 0.5][:input_channels],
+        ),
+    ])
     imgs_batch = []
     img_ages_batch = []
     lengths = []
     metadata = []
 
-    if "site_id" in data.columns or "building_id" in data.columns:
-        if "site_id" in data.columns:
-            data = data.rename(columns={"site_id": "building_id"})
-
-        groups = data.groupby("building_id")
+    data = data.reset_index(drop=True)
+    if "building_id" in data.columns:
+        groups = data.groupby("building_id", sort=False, dropna=False)
     else:
         groups = [(None, data)]
 
     for _, group in groups:
         buffer_size = group.get("buffer_size", pd.Series([4])).iloc[0]
 
-        if buffer_size != 4:
-            warn(
-                f"Model was likely trained with a buffer size of 4. Got {buffer_size=}."
-            )
-
-        geometry = group["geometry"].iloc[0]
+        if "image_date" in group:
+            dates = group["image_date"].map(to_date)
+        else:
+            dates = group["filename"].map(lambda filename: to_date(parse_date_str(filename)))
+        dates = dates.sort_values(kind="stable")
+        group = group.loc[dates.index]
 
         images = group["image"].map(lambda x: Image.open(BytesIO(x)).convert("RGB"))
-        images = images.map(lambda x: add_polygon_mask_to_img(x, geometry, buffer_size))
-        images = [RESNET_TRANSFORM(img) for img in images]
+        if input_channels == 4:
+            if "geometry" not in group or pd.isna(group["geometry"].iloc[0]):
+                raise ValueError("Four-channel inference requires a geometry column")
+            geometry = group["geometry"].iloc[0]
+            images = images.map(lambda x: add_polygon_mask_to_img(x, geometry, buffer_size))
+        images = [transform(img) for img in images]
         images = torch.stack(images)
-
-        img_dates_raw = group["image_date"] if "image_date" in group else group["filename"]
-        img_dates = [to_date(parse_date_str(filename)) for filename in img_dates_raw]
 
         imag_ages_normalized = [
             scale_year(
                 img_date.year
                 + (img_date - img_date.replace(day=1, month=1)).days / 365.25
             )
-            for img_date in img_dates
+            for img_date in dates
         ]
 
         imgs_batch.append(images)
@@ -222,7 +221,7 @@ def demo_input():
     from buildetect.data import BuildingImageSequenceBatch
 
     ds = data.BuildingImageSequenceDataset.from_image_dataset(
-        data.BuildingImageDataset.load()
+        data.BuildingImageDataset.load(add_polygon_mask=False)
     )
 
     dl = data.make_dataloader(
@@ -246,7 +245,7 @@ def demo_input():
 
             data.append(
                 {
-                    "site_id": building_id,
+                    "building_id": building_id,
                     "image": img_bytes,
                     "filename": fn,
                     "buffer_size": buffer_size,

@@ -9,27 +9,34 @@ from zipfile import ZipFile
 import pandas as pd
 import torch
 from PIL import Image
-from sklearn.exceptions import NotFittedError
-from sklearn.utils.validation import check_is_fitted
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms as T
 from torchvision.transforms.functional import normalize
 
-from buildetect import BASE_DIR
 from buildetect.preprocess import (
-    BuildingMetadataTransformer,
+    DEFAULT_DATASET_DIR,
     add_polygon_mask_to_img,
     get_or_create_building_metadata,
     get_or_create_image_metadata,
+    images_dir,
 )
 
 DataT = TypeVar("DataT")
 
 ImgTransformer: TypeAlias = Callable[[Image.Image], torch.Tensor]
 
-DEFAULT_DATASET_DIR = BASE_DIR / Path("dataset")
-DEFAULT_BUILDING_TRANSFORMER = BuildingMetadataTransformer()
+
+class ResizeWithIndependentMask(T.Resize):
+    def forward(self, image: Image.Image) -> Image.Image:
+        if image.mode != "RGBA":
+            return super().forward(image)
+        rgb = super().forward(image.convert("RGB"))
+        mask = T.functional.resize(
+            image.getchannel("A"), self.size, T.InterpolationMode.NEAREST
+        )
+        rgb.putalpha(mask)
+        return rgb
 
 
 class DynamicNormalize(T.Normalize):
@@ -46,7 +53,7 @@ class DynamicNormalize(T.Normalize):
 
 RESNET_TRANSFORM: ImgTransformer = T.Compose(
     [
-        T.Resize((224, 224)),
+        ResizeWithIndependentMask((224, 224)),
         T.ToTensor(),
         DynamicNormalize(
             mean=[0.485, 0.456, 0.406, 0.5], std=[0.229, 0.224, 0.225, 0.5]
@@ -60,7 +67,7 @@ def make_img_transformer(
 ):
     return T.Compose(
         [
-            T.Resize((img_size, img_size)),
+            ResizeWithIndependentMask((img_size, img_size)),
             T.ToTensor(),
             DynamicNormalize(
                 mean=[0.485, 0.456, 0.406, 0.5], std=[0.229, 0.224, 0.225, 0.5]
@@ -78,14 +85,11 @@ class BuildingImageData(TypedDict):
     is_constructed_confidence: float
     img_age: float
     img_age_norm: float
-    building_age: float
-    building_age_norm: float
     construction_year: int
-    construction_year_norm: float
-    polygon: str
+    construction_year_eligible: bool
+    polygon: str | None
     buffer_size: int
     filename: str
-    building_metadata: torch.Tensor
 
 
 class BuildingImageSequenceBatch(TypedDict):
@@ -97,39 +101,14 @@ class BuildingImageSequenceBatch(TypedDict):
     is_constructed: torch.Tensor
     is_constructed_confidence: torch.Tensor
     img_age_norm: torch.Tensor
-    building_age: torch.Tensor
-    building_age_norm: torch.Tensor
     construction_year: torch.Tensor
-    construction_year_norm: torch.Tensor
-    polygon: list[str]
-    building_metadata: torch.Tensor
+    construction_year_eligible: torch.Tensor
+    polygon: list[str | None]
     lengths: torch.Tensor
 
 
 class BuildingImageDataset(Dataset[BuildingImageData]):
-    """
-    Assumes structure:
-
-    ```
-    {dataset_dir}/
-        ├── images/
-        │   ├── 0/
-        │   │   ├── BUILDINGID.zip
-        │   │   ├── BUILDINGID/
-        │   │   │   ├── BUILDINGID-date1.png
-        │   │   │   ├── BUILDINGID-date2.png
-        │   │   │   └── ...
-        │   ├── 2/
-        │   │   ├── BUILDINGID.zip
-        │   │   ├── BUILDINGID/
-        │   │   │   ├── BUILDINGID-date1.png
-        │   │   │   ├── BUILDINGID-date2.png
-        │   │   │   └── ...
-        │   └── 4/
-        │       └── ...
-        └── dataset.csv
-    ```
-    """
+    """Dated photos grouped by building, optionally with a footprint channel."""
 
     def __init__(
         self,
@@ -138,24 +117,19 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
         dataset_dir: Path = DEFAULT_DATASET_DIR,
         img_transformer: ImgTransformer | None = None,
         img_resize: int = 64,
-        building_transformer: BuildingMetadataTransformer = DEFAULT_BUILDING_TRANSFORMER,
         add_polygon_mask: bool = True,
         buffer_size: int = 4,
         load_imgs_via_zip: bool = False,
     ):
         self.dataset_dir = dataset_dir
         self.img_size = img_resize
-        self.img_transformer: ImgTransformer = img_transformer or make_img_transformer(img_resize)
-        self.building_transformer = building_transformer
+        self.img_transformer: ImgTransformer = img_transformer or make_img_transformer(
+            img_resize
+        )
         self.image_metadata = image_metadata
         self.building_metadata = building_metadata
         self.buffer_size = buffer_size
         self.add_polygon_mask = add_polygon_mask
-
-        try:
-            check_is_fitted(self.building_transformer)
-        except NotFittedError:
-            self.building_transformer.fit(self.building_metadata)
 
         # filter images to those with corresponding building metadata
         self.image_metadata = self.image_metadata.loc[
@@ -173,21 +147,23 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
         image_metadata_path: Path | None = None,
         building_metadata_path: Path | None = None,
         img_transformer: ImgTransformer = RESNET_TRANSFORM,
-        building_transformer: BuildingMetadataTransformer = DEFAULT_BUILDING_TRANSFORMER,
         buffer_size: int = 4,
         add_polygon_mask: bool = True,
         load_imgs_via_zip: bool = False,
     ):
+        buildings = get_or_create_building_metadata(
+            dataset_dir, path=building_metadata_path
+        )
         return cls(
             dataset_dir=dataset_dir,
             image_metadata=get_or_create_image_metadata(
-                dataset_dir=dataset_dir, path=image_metadata_path
+                dataset_dir=dataset_dir,
+                path=image_metadata_path,
+                buffer_size=buffer_size,
+                buildings=buildings,
             ),
-            building_metadata=get_or_create_building_metadata(
-                dataset_dir=dataset_dir, path=building_metadata_path
-            ),
+            building_metadata=buildings,
             img_transformer=img_transformer,
-            building_transformer=building_transformer,
             buffer_size=buffer_size,
             add_polygon_mask=add_polygon_mask,
             load_imgs_via_zip=load_imgs_via_zip,
@@ -195,7 +171,7 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
 
     @cached_property
     def images_dir(self):
-        return self.dataset_dir / "images"
+        return images_dir(self.dataset_dir)
 
     @cached_property
     def buffer_dir(self):
@@ -242,51 +218,24 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
         img = self.get_image(idx)
         img_size = img.size
 
+        polygon = metadata_row.get("polygon")
+        if pd.isna(polygon) or not polygon:
+            polygon = None
         if self.add_polygon_mask:
-            img = add_polygon_mask_to_img(img, metadata_row["polygon"])
-
+            if polygon is None:
+                raise ValueError(
+                    "Four-channel training requires geometry. Use RGB for images without footprints."
+                )
+            img = add_polygon_mask_to_img(img, polygon, self.buffer_size)
         img = self.img_transformer(img)
-
-        assert metadata_row.name and isinstance(metadata_row.name, tuple)
         building_id, date = cast(tuple[str, str], metadata_row.name)
         filename = metadata_row["filename"]
-
-        # TODO: this part should be cached as it doesn't change per image
-        building_metadata_row = cast(pd.Series, self.building_metadata.loc[building_id])
-        # transformer expects a dataframe, not a single row
-        building_metadata = building_metadata_row.to_frame().T
-        building_metadata_tensor = torch.tensor(
-            self.building_transformer.transform(building_metadata),
-            dtype=torch.float32,
-        )
-
-        construction_year_date = pd.to_datetime(
-            f"{int(metadata_row['construction_year'])}-01-01"
-        )
         img_date = pd.to_datetime(metadata_row["date_valid"])
-
-        if metadata_row["is_constructed"]:
-            building_age = (img_date - construction_year_date).days / 365.25
-        else:
-            building_age = 0
-
-        building_age_norm = (
-            self.building_transformer.scale_age(building_age)
-            if building_age > 0
-            else 0.0
-        )
-
         img_age = (
             img_date.year + (img_date - img_date.replace(day=1, month=1)).days / 365.25
         )
-        img_age_norm = self.building_transformer.scale_year(img_age)
-
-        construction_year_norm = (
-            self.building_transformer.scale_year(metadata_row["construction_year"])
-            if metadata_row["construction_year"]
-            > self.building_transformer.norm_year_min
-            else 0.0
-        )
+        # Match the year scaling used by the image encoder and ONNX inference.
+        img_age_norm = (img_age - 1900) / 150
 
         return {
             "image": img,
@@ -297,14 +246,13 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
             "is_constructed_confidence": metadata_row["is_constructed_confidence"],
             "img_age": img_age,
             "img_age_norm": img_age_norm,
-            "building_age": building_age,
-            "building_age_norm": building_age_norm,
             "construction_year": metadata_row["construction_year"],
-            "construction_year_norm": construction_year_norm,
-            "polygon": metadata_row["polygon"],
+            "construction_year_eligible": bool(
+                metadata_row.get("construction_year_eligible", True)
+            ),
+            "polygon": polygon,
             "buffer_size": self.buffer_size,
             "filename": filename,
-            "building_metadata": building_metadata_tensor,
         }
 
     def __del__(self):
@@ -353,7 +301,9 @@ class BuildingImageSequenceDataset(Dataset[list[BuildingImageData]]):
 
     def __getitem__(self, idx: int) -> list[BuildingImageData]:
         building_id = self._building_ids[idx]
-        building_data = self.image_metadata.xs(building_id, level="building_id")
+        building_data = self.image_metadata.xs(
+            building_id, level="building_id"
+        ).sort_index()
 
         series_data = []
         for date_idx, _ in building_data.iterrows():
@@ -408,25 +358,17 @@ def collate_building_series(
     is_constructed_batch = []
     is_constructed_confidence_batch = []
     img_age_norm_batch = []
-    building_age_batch = []
-    building_age_norm_batch = []
     construction_year_batch = []
-    construction_year_norm_batch = []
     polygon_batch = []
     buffer_sizes_batch = []
     filenames_batch = []
-    building_metadata_batch = []
     lengths_batch = []
 
     for series_data in batch:
         building_ids_batch.append(series_data[0]["building_id"])
         buffer_sizes_batch.append(series_data[0]["buffer_size"])
-        building_age_batch.append(series_data[0]["building_age"])
-        building_age_norm_batch.append(series_data[0]["building_age_norm"])
         construction_year_batch.append(series_data[0]["construction_year"])
-        construction_year_norm_batch.append(series_data[0]["construction_year_norm"])
         polygon_batch.append(series_data[0]["polygon"])
-        building_metadata_batch.append(series_data[0]["building_metadata"].squeeze())
         lengths_batch.append(len(series_data))
 
         current_series_images = []
@@ -491,15 +433,13 @@ def collate_building_series(
         "img_age_norm": padded_img_age_norm,  # (batch_size, max_series_len)
         "date": dates_batch,
         "building_id": building_ids_batch,
-        "building_age": torch.tensor(building_age_batch, dtype=torch.float32),
-        "building_age_norm": torch.tensor(building_age_norm_batch, dtype=torch.float32),
         "construction_year": torch.tensor(construction_year_batch, dtype=torch.int32),
-        "construction_year_norm": torch.tensor(
-            construction_year_norm_batch, dtype=torch.float32
+        "construction_year_eligible": torch.tensor(
+            [series[0].get("construction_year_eligible", True) for series in batch],
+            dtype=torch.bool,
         ),
         "polygon": polygon_batch,
         "buffer_size": buffer_sizes_batch,
         "filename": filenames_batch,
-        "building_metadata": torch.stack(building_metadata_batch),
         "lengths": torch.tensor(lengths_batch, dtype=torch.long),  # (batch_size)
     }

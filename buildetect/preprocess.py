@@ -1,121 +1,55 @@
 import functools
+import json
 import logging
+import os
 import zipfile
 from pathlib import Path
-from typing import TypeAlias, overload
 
 import numpy as np
 import pandas as pd
-import scipy.sparse
-import torch
 from matplotlib.path import Path as GeoPath
-from numpy.typing import NDArray
 from PIL import Image
 from shapely import MultiPolygon, Polygon, wkt
-from sklearn.base import BaseEstimator, TransformerMixin
-from sklearn.compose import ColumnTransformer, make_column_selector
-from sklearn.decomposition import PCA
-from sklearn.exceptions import NotFittedError
-from sklearn.impute import SimpleImputer
-from sklearn.pipeline import Pipeline, make_pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
-from sklearn.utils.validation import check_is_fitted
 
 from buildetect import BASE_DIR
 
 logger = logging.getLogger(__name__)
 
-# fmt: off
-DEFAULT_DATASET_DIR = BASE_DIR / Path("dataset")
-METADATA_COLS = [
-    "attribute_103",
-    "attribute_162",
-    "attribute_40",
-    "attribute_70",
-
-    "attribute_01",
-    "attribute_02",
-
-    "attribute_08",
-    "attribute_09",
-    "attribute_06",
-    "attribute_07",
-    "attribute_10",
-    "attribute_11",
-    "attribute_12",
-    "attribute_13",
-    "attribute_14",
-
-    "attribute_17",
-
-    "attribute_19",
-    "attribute_20",
-    "attribute_21",
-
-    "attribute_22",
-
-    "attribute_24",
-    "attribute_25",
-    "attribute_26",
-    "attribute_27",
-
-    "attribute_30",
-    "attribute_31",
-
-    # "attribute_35",
-
-    # "attribute_41",
-    # "attribute_42",
-
-    # "attribute_67",
-
-    # "attribute_71",
-
-    # "attribute_72",
-    # "attribute_73",
-
-    # "attribute_74",
-    # "attribute_75",
-
-    "attribute_76",
-    "attribute_77",
-
-    # "attribute_78",
-    # "attribute_79",
-
-    # "attribute_92",
-    # "attribute_93",
-
-    # "attribute_96",
-    # "attribute_97",
-
-    # "attribute_107",
-
-    # "attribute_115",
-
-    # "attribute_117",
-
-    "attribute_156",
-    # "attribute_157",
-    "attribute_158",
-    "attribute_159",
-
-    # "attribute_160",
-    # "attribute_163",
-
-    # "attribute_165",
-    # "attribute_166",
-
-    # "attribute_168",
-    # "attribute_169",
-]
-# fmt: on
+DEFAULT_DATASET_DIR = (
+    Path(os.environ.get("BUILDETECT_DATASET_DIR", BASE_DIR / "dataset"))
+    .expanduser()
+    .resolve()
+)
 
 
-# NOTE: we use first of january instead of mid-year as default replacement:
-#   * if we would use mid-year, the maximum error could get up to 20 years worst-case
-#   * with first of january, the maximum error is 12 months
-#   * however, this can yield images being labeled as true where no building is visible yet
+def dataset_layout(dataset_dir: Path) -> dict:
+    """Optional source paths and column aliases belong to the local dataset."""
+    path = dataset_dir / "layout.json"
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def images_dir(dataset_dir: Path) -> Path:
+    return dataset_dir / dataset_layout(dataset_dir).get("images_dir", "images")
+
+
+def read_buildings(dataset_dir: Path, path: Path | None = None) -> pd.DataFrame:
+    layout = dataset_layout(dataset_dir)
+    aliases = layout.get("columns", {}) if path is None else {}
+    path = path or dataset_dir / layout.get("buildings_csv", "buildings.csv")
+    names = {
+        aliases.get(key, key): key
+        for key in ("building_id", "construction_year", "geometry")
+    }
+    buildings = pd.read_csv(
+        path, usecols=lambda name: name in names, dtype=str, keep_default_na=False
+    ).rename(columns=names)
+    for key in ("building_id", "construction_year"):
+        if key not in buildings or buildings[key].eq("").any():
+            raise ValueError(f"Expected a nonempty {key} for every building")
+    buildings["construction_year"] = buildings.construction_year.astype(int)
+    return buildings.set_index("building_id", verify_integrity=True)
+
+
 DATE_VALID_MONTH_DAY_REPLACEMENT = "01-01"
 "replacement for dates with missing month and date (e.g., 1985-00-00 -> 1985-01-01)"
 
@@ -123,8 +57,7 @@ DATE_VALID_MONTH_DAY_MID_YEAR_REPLACEMENT = "07-02"
 
 
 def parse_date_str(filename: str) -> str:
-    _, date = filename.split("_")
-    date, _, _ = date.rpartition(".")
+    date = Path(filename).stem.rsplit("_", 1)[-1]
 
     if "." in date:  # german date format
         date = "-".join(date.split(".")[::-1])
@@ -152,70 +85,40 @@ def to_date(
 
 
 def _get_image_metadata(
-    building_data_path: Path = DEFAULT_DATASET_DIR / "dataset.csv",
-    images_dir: Path = DEFAULT_DATASET_DIR / "images",
+    buildings: pd.DataFrame,
+    root: Path,
     date_fix: str = DATE_VALID_MONTH_DAY_REPLACEMENT,
 ) -> pd.DataFrame:
-    building_df = pd.read_csv(building_data_path).rename(
-        columns={
-            "site_id": "building_id",
-            "year_built": "construction_year",
-        }
-    )
-
-    imgs_data = []
-
-    has_unpacked_images = any((images_dir / "4").glob("**/*.png"))
-
-    if has_unpacked_images:
-        for img_path in (images_dir / "4").glob("**/*.png"):
-            date = parse_date_str(img_path.name)
-            building_id = img_path.parent.name
-
-            imgs_data.append(
-                {
-                    "building_id": building_id,
-                    "date": date,
-                    "filename": img_path.name,
-                }
-            )
-    else:
-        for building_imgs_zip in (images_dir / "4").iterdir():
-            if not building_imgs_zip.is_file() or building_imgs_zip.suffix != ".zip":
-                continue
-
-            building_id = building_imgs_zip.stem
-
-            with zipfile.ZipFile(building_imgs_zip) as zf:
-                for item in zf.filelist:
-                    date = parse_date_str(item.filename)
-
-                    imgs_data.append(
-                        {
-                            "building_id": building_id,
-                            "date": date,
-                            "filename": item.filename,
-                        }
-                    )
-
+    rows = []
+    for building_id in buildings.index:
+        folder = root / building_id
+        archive = root / f"{building_id}.zip"
+        if folder.is_dir():
+            files = [f.name for f in folder.iterdir() if f.is_file()]
+        elif archive.is_file():
+            with zipfile.ZipFile(archive) as zf:
+                files = zf.namelist()
+        else:
+            continue
+        for filename in sorted(files):
+            if Path(filename).suffix.lower() in {".png", ".jpg", ".jpeg"}:
+                rows.append((building_id, parse_date_str(filename), filename))
+    if not rows:
+        raise ValueError(f"No matching building images found in {root}")
     imgs_df = (
-        pd.DataFrame(imgs_data)
-        .sort_values(by=["building_id", "date"])
-        # there's a few duplicates in the dataset
-        # e.g. site_a_2022-02-23.png and site_a_23.02.2022.png
-        .drop_duplicates(subset=["building_id", "date"])
+        pd.DataFrame(rows, columns=["building_id", "date", "filename"])
+        .sort_values(["building_id", "date"])
+        .drop_duplicates(["building_id", "date"])
         .reset_index(drop=True)
     )
-
-    building_polygons = building_df.set_index("building_id")["geometry"]
-    building_years: pd.Series[str] = building_df.set_index("building_id")[
-        "construction_year"
-    ]
-
+    building_polygons = buildings.get("geometry", pd.Series(dtype=str))
+    building_years = buildings["construction_year"]
     building_years_as_dates = building_years.map(
         lambda x: f"{x}-{DATE_VALID_MONTH_DAY_REPLACEMENT}"
     )
-    imgs_dates_str = imgs_df["date"].map(functools.partial(to_valid_date_str, replacement=date_fix))
+    imgs_dates_str = imgs_df["date"].map(
+        functools.partial(to_valid_date_str, replacement=date_fix)
+    )
     imgs_dates = imgs_dates_str.map(functools.partial(to_date, replacement=date_fix))
     imgs_df = imgs_df.assign(
         construction_year=imgs_df["building_id"].map(building_years),
@@ -256,184 +159,26 @@ def _get_image_metadata(
     return imgs_df
 
 
-FloatOrArray: TypeAlias = float | NDArray[np.floating] | torch.Tensor
-
-
-class BuildingMetadataTransformer(TransformerMixin, BaseEstimator):
-    def __init__(
-        self,
-        transformer: TransformerMixin | None = None,
-        construction_year_column: str = "construction_year",
-        norm_year_min: int = 1900,
-        norm_year_max: int = 2050,
-    ):
-        self.construction_year_column = construction_year_column
-        self.norm_year_min = norm_year_min
-        self.norm_year_max = norm_year_max
-
-        self.transformer: TransformerMixin
-
-        if transformer is not None:
-            self.transformer = transformer
-        else:
-            # TODO: dimension reduction to prevent overfitting?
-            self.transformer = Pipeline(
-                [
-                    (
-                        "col_transforms",
-                        ColumnTransformer(
-                            transformers=[
-                                (
-                                    "num",
-                                    make_pipeline(
-                                        SimpleImputer(strategy="mean"),
-                                        StandardScaler(),
-                                    ),
-                                    make_column_selector(dtype_include=np.number),  # type: ignore
-                                ),
-                                (
-                                    "cat",
-                                    make_pipeline(
-                                        SimpleImputer(strategy="most_frequent"),
-                                        OneHotEncoder(handle_unknown="ignore"),
-                                    ),
-                                    make_column_selector(dtype_include=object),  # type: ignore
-                                ),
-                                (
-                                    "bool",
-                                    "passthrough",
-                                    make_column_selector(dtype_include=np.bool_),  # type: ignore
-                                ),
-                            ],
-                            remainder="passthrough",
-                            sparse_threshold=0,
-                        ),
-                    ),
-                    ("reduce_dim", PCA(n_components=0.95)),
-                ]
-            )
-
-    def fit(self, X: pd.DataFrame, y=None):  # type: ignore
-        # years = X[self._construction_year_column].values.astype(float)
-        # self.construction_year_scaler_.fit(years.reshape(-1, 1))
-
-        X_processed = self._preprocess_data(X)
-
-        self.transformer.fit(X_processed, y)  # type: ignore
-        return self
-
-    @overload
-    def scale_year(self, year: float) -> float: ...
-    @overload
-    def scale_year(self, year: NDArray[np.floating]) -> NDArray[np.floating]: ...
-    @overload
-    def scale_year(self, year: torch.Tensor) -> torch.Tensor: ...
-    def scale_year(self, year: FloatOrArray) -> FloatOrArray:
-        return (year - self.norm_year_min) / (self.norm_year_max - self.norm_year_min)
-
-    @overload
-    def inverse_scale_year(self, year: float) -> float: ...
-    @overload
-    def inverse_scale_year(
-        self, year: NDArray[np.floating]
-    ) -> NDArray[np.floating]: ...
-    @overload
-    def inverse_scale_year(self, year: torch.Tensor) -> torch.Tensor: ...
-    def inverse_scale_year(self, year: FloatOrArray) -> FloatOrArray:
-        return (year * (self.norm_year_max - self.norm_year_min)) + self.norm_year_min
-
-    @overload
-    def scale_age(self, age: float) -> float: ...
-    @overload
-    def scale_age(self, age: NDArray[np.floating]) -> NDArray[np.floating]: ...
-    @overload
-    def scale_age(self, age: torch.Tensor) -> torch.Tensor: ...
-    def scale_age(self, age: FloatOrArray) -> FloatOrArray:
-        construction_year = self.norm_year_max - age
-
-        return self.scale_year(construction_year)
-
-    @overload
-    def inverse_scale_age(self, age_norm: float) -> float: ...
-    @overload
-    def inverse_scale_age(
-        self, age_norm: NDArray[np.floating]
-    ) -> NDArray[np.floating]: ...
-    @overload
-    def inverse_scale_age(self, age_norm: torch.Tensor) -> torch.Tensor: ...
-    def inverse_scale_age(self, age_norm: FloatOrArray) -> FloatOrArray:
-        construction_year = self.inverse_scale_year(age_norm)
-        return self.norm_year_max - construction_year
-
-    def transform(self, X: pd.DataFrame) -> np.ndarray:  # type: ignore
-        check_is_fitted(self)
-
-        X_processed = self._preprocess_data(X)
-
-        out = self.transformer.transform(X_processed)  # type: ignore
-        assert not isinstance(out, scipy.sparse.spmatrix)
-
-        return out
-
-    def _preprocess_data(self, X: pd.DataFrame) -> pd.DataFrame:
-        num_cols = X.select_dtypes(include=np.floating).columns.tolist()
-        X_processed = X.copy()
-        X_processed[num_cols] = X[num_cols].astype("float").replace(-999.0, np.nan)
-        X_processed = X_processed.loc[:, METADATA_COLS]
-
-        return X_processed
-
-    def __sklearn_is_fitted__(self) -> bool:
-        try:
-            check_is_fitted(self.transformer)  # type: ignore
-            return True
-        except NotFittedError:
-            return False
-
-
 def get_or_create_image_metadata(
     dataset_dir: Path = DEFAULT_DATASET_DIR,
     date_fix: str = DATE_VALID_MONTH_DAY_REPLACEMENT,
     path: Path | None = None,
     force: bool = False,
+    buffer_size: int = 4,
+    buildings: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    path = path or dataset_dir / "image_metadata.parquet"
-
+    # Keep the original cache name for the default crop.
+    name = "image_metadata" if buffer_size == 4 else f"image_metadata_{buffer_size}"
+    path = path or dataset_dir / f"{name}.parquet"
     if path.exists() and not force:
-        logger.info(f"loading image metadata from {path}")
         return pd.read_parquet(path)
-    else:
-        logger.info("creating metadata")
-        metadata = _get_image_metadata(
-            building_data_path=dataset_dir / "dataset.csv",
-            images_dir=dataset_dir / "images",
-            date_fix=date_fix,
-        )
-        metadata.to_parquet(path)
-        logger.info(f"saved image metadata to {path}")
-
-        return metadata
-
-
-def _get_building_metadata(
-    building_data_path: Path = DEFAULT_DATASET_DIR / "dataset.csv",
-) -> pd.DataFrame:
-    df = pd.read_csv(building_data_path).rename(
-        columns={
-            "site_id": "building_id",
-            "year_built": "construction_year",
-        }
+    if buildings is None:
+        buildings = get_or_create_building_metadata(dataset_dir)
+    metadata = _get_image_metadata(
+        buildings, images_dir(dataset_dir) / str(buffer_size), date_fix
     )
-
-    df = df.loc[df["category"] == "example_category"]
-    cyear_q01, cyear_q99 = df["construction_year"].quantile([0.01, 0.99])
-    df = df.loc[
-        (df["construction_year"] >= cyear_q01) & (df["construction_year"] <= cyear_q99),
-        :,
-    ]
-
-    df = df.set_index("building_id")
-    return df
+    metadata.to_parquet(path)
+    return metadata
 
 
 def get_or_create_building_metadata(
@@ -441,27 +186,22 @@ def get_or_create_building_metadata(
     path: Path | None = None,
     force: bool = False,
 ) -> pd.DataFrame:
+    if path is not None and path.suffix.lower() == ".csv":
+        return read_buildings(dataset_dir, path)
     path = path or dataset_dir / "building_metadata.parquet"
-
+    if path.suffix.lower() != ".parquet":
+        raise ValueError("Expected a CSV or Parquet file")
     if path.exists() and not force:
-        logger.info(f"loading building metadata from {path}")
+        import pyarrow.parquet as pq
 
-        suff = path.suffix.lower()
-        if suff == ".csv":
-            return pd.read_csv(path, index_col=["building_id"])
-        elif suff == ".parquet":
-            return pd.read_parquet(path)
-        else:
-            raise ValueError(f"Unsupported format: {suff}. Use .csv or .parquet.")
-    else:
-        logger.info("creating building metadata")
-        metadata = _get_building_metadata(
-            building_data_path=dataset_dir / "dataset.csv",
-        )
-        metadata.to_parquet(path)
-        logger.info(f"saved building metadata to {path}")
-
-        return metadata
+        schema = pq.read_schema(path)
+        columns = [
+            key for key in ("construction_year", "geometry") if key in schema.names
+        ]
+        return pd.read_parquet(path, columns=columns)
+    buildings = read_buildings(dataset_dir)
+    buildings.to_parquet(path)
+    return buildings
 
 
 def geo_to_pixel(
@@ -479,17 +219,12 @@ def geo_to_pixel(
     return x_px, y_px
 
 
-def add_polygon_mask_to_img(
-    rgb_image: Image.Image,
+def rasterize_polygon_mask(
     geometry_wkt: str,
+    image_size: tuple[int, int],
     buffer_size: int = 0,
 ) -> Image.Image:
-    rgb_array = np.array(rgb_image)
-
-    if rgb_array.ndim != 3 or rgb_array.shape[2] != 3:
-        raise ValueError("rgb_image must be an RGB PIL Image")
-
-    image_height, image_width = rgb_array.shape[:2]
+    image_width, image_height = image_size
     geom = wkt.loads(geometry_wkt)
 
     bounds_xmin, bounds_ymin, bounds_xmax, bounds_ymax = geom.bounds
@@ -537,6 +272,14 @@ def add_polygon_mask_to_img(
             )
             alpha_channel[interior_mask] = 0
 
-    rgba_array = np.concatenate([rgb_array, alpha_channel[..., np.newaxis]], axis=2)
+    return Image.fromarray(alpha_channel)
 
-    return Image.fromarray(rgba_array, mode="RGBA")
+
+def add_polygon_mask_to_img(
+    rgb_image: Image.Image, geometry_wkt: str, buffer_size: int = 0
+) -> Image.Image:
+    if rgb_image.mode != "RGB":
+        raise ValueError("rgb_image must be an RGB PIL Image")
+    rgba = rgb_image.copy()
+    rgba.putalpha(rasterize_polygon_mask(geometry_wkt, rgb_image.size, buffer_size))
+    return rgba

@@ -8,15 +8,14 @@ from torch.utils.data import DataLoader
 
 from buildetect.data import (
     DEFAULT_DATASET_DIR,
-    RESNET_TRANSFORM,
     BuildingImageData,
     BuildingImageDataset,
     BuildingImageSequenceDataset,
     make_dataloader,
 )
+from buildetect.evaluation.predictions import contradicted_years
 from buildetect.preprocess import (
     DATE_VALID_MONTH_DAY_REPLACEMENT,
-    BuildingMetadataTransformer,
     get_or_create_building_metadata,
     get_or_create_image_metadata,
 )
@@ -42,7 +41,8 @@ class BuildingDataModule(L.LightningDataModule):
         num_workers: int = 4,
         load_imgs_via_zip: bool = False,
         test_size: float = 0.2,
-        random_state: int | None = None,
+        random_state: int = 42,
+        split_ids: dict[str, list[str]] | None = None,
     ):
         super().__init__()
         self.dataset_dir = Path(dataset_dir)
@@ -63,12 +63,12 @@ class BuildingDataModule(L.LightningDataModule):
         self.buffer_size = buffer_size
         self.add_polygon_mask = add_polygon_mask
         self.image_transformer = None
-        self.building_transformer = BuildingMetadataTransformer()
         self.batch_size = batch_size
         self.num_workers = num_workers
         self.load_imgs_via_zip = load_imgs_via_zip
         self.test_size = test_size
         self.random_state = random_state
+        self.split_ids = split_ids
 
     def prepare_data(self):
         pass
@@ -78,11 +78,20 @@ class BuildingDataModule(L.LightningDataModule):
             self.dataset_dir, path=self.building_metadata_path
         )
 
+        image_df = get_or_create_image_metadata(
+            self.dataset_dir,
+            path=self.image_metadata_path,
+            date_fix=self.date_fix,
+            force=self.recreate_metadata,
+            buildings=building_df,
+            buffer_size=self.buffer_size,
+        )
+        building_df = building_df.loc[building_df.index.isin(image_df.index.get_level_values("building_id"))]
         validated_df = None
         filter_building_ids: list[str] | None = None
 
         if self.validated_annotations_path:
-            validated_df = pd.read_csv(self.validated_annotations_path)
+            validated_df = pd.read_csv(self.validated_annotations_path, dtype={"building_id": str})
             if self.use_only_validated_annotations:
                 filter_building_ids = validated_df["building_id"].unique().tolist()
 
@@ -98,60 +107,43 @@ class BuildingDataModule(L.LightningDataModule):
             building_df = building_df.loc[filter_building_ids]
             print(f"filtered building_df: {len(building_df)=}")
 
-        image_df = get_or_create_image_metadata(
-            self.dataset_dir,
-            path=self.image_metadata_path,
-            date_fix=self.date_fix,
-            force=self.recreate_metadata,
-        )
         if validated_df is not None:
-            validated_year_by_bid = validated_df.set_index("building_id")[
-                "first_construction_date"
-            ]
-            # update with validated years
-            updateable_images = image_df.index.get_level_values("building_id").isin(
-                validated_year_by_bid.index
+            # A review establishes a first visible photo, not a construction year.
+            dates = validated_df.set_index("building_id")["first_construction_date"].dropna()
+            ids = image_df.index.get_level_values("building_id")
+            photos = image_df.index.get_level_values("date")
+            first = image_df.loc[image_df.is_constructed].reset_index().groupby("building_id").date.min()
+            conflicts = contradicted_years(building_df.construction_year, first, dates)
+            image_df = image_df.copy()
+            image_df["construction_year_eligible"] = ~ids.isin(conflicts)
+            selected = ids.isin(dates.index)
+            onset = ids[selected].map(dates)
+            target = (onset != "never") & (photos[selected] >= onset)
+            image_df.loc[selected, "is_constructed"] = target
+            image_df.loc[selected, "is_constructed_confidence"] = target.astype(float)
+
+        if self.split_ids is None:
+            building_train_df, holdout = train_test_split(
+                building_df, test_size=self.test_size, random_state=self.random_state
             )
-            image_df.loc[updateable_images, "is_constructed"] = image_df.loc[
-                updateable_images
-            ].index.get_level_values("date") >= image_df.loc[
-                updateable_images
-            ].index.get_level_values("building_id").map(validated_year_by_bid)
-            image_df.loc[updateable_images, "is_constructed_confidence"] = (
-                image_df.loc[updateable_images].index.get_level_values("date")
-                >= image_df.loc[updateable_images]
-                .index.get_level_values("building_id")
-                .map(validated_year_by_bid)
-            ).astype(float)
-
-            updateable_buildings = building_df.index.isin(validated_year_by_bid.index)
-
-            def update_construction_year(bid):
-                validated_year = int(validated_year_by_bid[bid].split("-")[0])
-                original_year = building_df.loc[bid, "construction_year"]
-                first_image_year = int(
-                    image_df.xs(bid, level="building_id").index.min().split("-")[0]
-                )
-
-                if validated_year > original_year:  # pyright: ignore[reportOperatorIssue]
-                    return max(validated_year, first_image_year)
-                else:
-                    return original_year
-
-            building_df.loc[updateable_buildings, "construction_year"] = (
-                building_df.loc[updateable_buildings]
-                .index.map(update_construction_year)
-                .values
+            building_test_df, building_val_df = train_test_split(
+                holdout, test_size=0.5, random_state=self.random_state
             )
+            self.split_ids = {
+                "train": building_train_df.index.tolist(),
+                "validation": building_val_df.index.tolist(),
+                "test": building_test_df.index.tolist(),
+            }
+        else:
+            split_ids = [building_id for ids in self.split_ids.values() for building_id in ids]
+            if len(split_ids) != len(set(split_ids)):
+                raise ValueError("A building is assigned to more than one split.")
+            if set(self.split_ids) != {"train", "validation", "test"} or not all(self.split_ids.values()):
+                raise ValueError("The original split must include train, validation, and test.")
+            building_train_df = building_df.loc[self.split_ids["train"]]
+            building_val_df = building_df.loc[self.split_ids["validation"]]
+            building_test_df = building_df.loc[self.split_ids["test"]]
 
-        building_train_df, building_test_df = train_test_split(
-            building_df, test_size=self.test_size, random_state=self.random_state
-        )
-        # building_test_df, building_val_df = train_test_split(
-        #     building_test_df, test_size=0.5, random_state=self.random_state
-        # )
-
-        self.building_transformer.fit(building_train_df)
 
         def make_dataset(meta_df):
             img_ds = BuildingImageDataset(
@@ -159,7 +151,6 @@ class BuildingDataModule(L.LightningDataModule):
                 image_metadata=image_df,
                 building_metadata=meta_df,
                 img_resize=self.image_size,
-                building_transformer=self.building_transformer,
                 buffer_size=self.buffer_size,
                 add_polygon_mask=self.add_polygon_mask,
                 load_imgs_via_zip=self.load_imgs_via_zip,
@@ -167,9 +158,7 @@ class BuildingDataModule(L.LightningDataModule):
             return BuildingImageSequenceDataset.from_image_dataset(img_ds)
 
         self.train_dataset = make_dataset(building_train_df)
-        # we're not doing hyperparameter tuning or early stopping, so no test/validation split
-        # use the full set for validation
-        self.val_dataset = make_dataset(building_test_df)
+        self.val_dataset = make_dataset(building_val_df)
         self.test_dataset = make_dataset(building_test_df)
 
     def train_dataloader(self) -> DataLoader[list[BuildingImageData]]:

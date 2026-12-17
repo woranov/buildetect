@@ -8,7 +8,10 @@ import pandas as pd
 import torch
 from torch.nn.utils.rnn import unpad_sequence
 
-import preprocess  # isort: skip
+if __package__:
+    from . import preprocess
+else:
+    import preprocess
 
 
 PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
@@ -20,17 +23,17 @@ def model_fn(model_dir: str | None = None) -> onnxruntime.InferenceSession:
 
 
 def predict_fn(data: pd.DataFrame, model: onnxruntime.InferenceSession) -> pd.DataFrame:
-    batch = preprocess.preprocess_batch(data)
+    inputs = {item.name: item.shape for item in model.get_inputs()}
+    channels, height, width = inputs["images"][-3:]
+    batch = preprocess.preprocess_batch(
+        data, image_size=(height, width), input_channels=channels
+    )
     outputs = model.run(
         output_names=["logits"],
-        input_feed={
-            "images": batch["images"].numpy(),
-            "img_ages": batch["img_ages"].numpy(),
-            "lengths": batch["lengths"].numpy(),
-        },
+        input_feed={name: batch[name].numpy() for name in inputs},
     )
 
-    logits = torch.tensor(outputs[0]).squeeze()
+    logits = torch.from_numpy(outputs[0]).squeeze(-1)
     probabilities = torch.sigmoid(logits)
 
     probabilities = unpad_sequence(
@@ -38,57 +41,28 @@ def predict_fn(data: pd.DataFrame, model: onnxruntime.InferenceSession) -> pd.Da
         lengths=batch["lengths"],
         batch_first=True,
     )
-    probabilities = np.concat([probs.numpy() for probs in probabilities])
-
-    data = pd.concat(
-        [
-            data.drop(columns=["image"]),
-            pd.DataFrame({"probabilities": probabilities}),
-        ],
-        axis=1,
-    )
-
-    return data
+    ordered = pd.concat(batch["data"]).drop(columns=["image"])
+    ordered["probabilities"] = np.concatenate([probs.numpy() for probs in probabilities])
+    return ordered.sort_index(kind="stable")
 
 
 def input_fn(request_body: bytes, request_content_type: str) -> pd.DataFrame:
     logger = logging.getLogger(__name__)
 
     if request_content_type == "application/json+feather":
-        logger.info(f"Received: application/json+feather with {request_body}")
-
-        # TODO: replace with actual feather file retrieval logic
-        # feather_url = json.loads(request_body)[0]
-        # feather_body = asyncio.run(get_feather_file(feather_url))
-
-        feather_body = request_body
-
-        df = pd.read_feather(BytesIO(feather_body))
-        if "valid_image" in df.columns:
-            df = df[df["valid_image"]]
-
-        if len(df) == 0:
-            raise Exception("No data")
-
-        df = df[pd.notna(df["image"])]
-
-        def raise_missing_col(col):
-            raise ValueError(f"Missing required column: {col}")
-
-        for required_col in ["image", "geometry"]:
-            if required_col not in df.columns:
-                raise_missing_col(required_col)
-
-        # no building_id -> assume single building
-        # if "building_id" not in df.columns and "site_id" not in df.columns:
-        #     raise_missing_col("building_id")
+        df = pd.read_feather(BytesIO(request_body))
+        if "image" not in df:
+            raise ValueError("Missing required column: image")
+        df = df.dropna(subset=["image"]).copy()
+        if df.empty:
+            raise ValueError("No images supplied")
 
         if "buffer_size" not in df.columns:
             df["buffer_size"] = 4
             logger.warning("No 'buffer_size' column found. Defaulting to 4.")
 
         if "filename" not in df.columns and "image_date" not in df.columns:
-            raise_missing_col("filename or image_date")
+            raise ValueError("Supply filename or image_date")
 
         return df
 
