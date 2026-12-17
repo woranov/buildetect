@@ -114,7 +114,7 @@ def evaluate_classifier(
     num_workers: int = 0,
     device: str = "cpu",
 ) -> Evaluation:
-    loader = make_dataloader(dataset, batch_size=batch_size, num_workers=num_workers)
+    loader = make_dataloader(dataset, shuffle=False, batch_size=batch_size, num_workers=num_workers)
     model = model.eval().to(device)
     frames = []
     with torch.inference_mode():
@@ -138,7 +138,7 @@ def evaluate_classifier(
                         "is_constructed": bool(batch["is_constructed"][i, j]),
                         "pred_prob": probability,
                     })
-    return evaluate_frame_predictions(pd.DataFrame.from_records(frames))
+    return evaluate_frame_predictions(pd.DataFrame.from_records(frames), threshold=model.decision_threshold)
 
 
 def evaluate_frame_predictions(
@@ -184,6 +184,7 @@ def restore_classifier(checkpoint: dict) -> LightningImageSequenceClassifier:
     missing, unexpected = model.load_state_dict(prediction_weights, strict=False)
     if unexpected or any(key.startswith(prefixes) for key in missing):
         raise ValueError(f"Checkpoint architecture mismatch. Missing={missing}, unexpected={unexpected}")
+    model.on_load_checkpoint(checkpoint)
     return model
 
 
@@ -280,6 +281,7 @@ def main() -> int:
         buffer_size=buffer_size,
         validated_annotations_path=annotations_path,
         add_polygon_mask=add_polygon_mask,
+        construction_cutoff=settings.get("construction_cutoff"),
         split_ids=saved_splits,
     )
     data.setup()
@@ -315,7 +317,7 @@ def main() -> int:
             "annotations_path": annotations_path,
             "image_size": image_size,
             "buffer_size": buffer_size,
-            "threshold": THRESHOLD,
+            "threshold": model.decision_threshold,
         },
     )
     print(f"Evaluation results saved to {args.output_dir}")

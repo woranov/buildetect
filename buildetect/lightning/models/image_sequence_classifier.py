@@ -11,7 +11,7 @@ from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 from buildetect.data import BuildingImageSequenceBatch, BuildingImageSequenceDataset
-from buildetect.evaluation.classification_metrics import BuildingEvaluationMetrics
+from buildetect.evaluation.classification_metrics import BuildingEvaluationMetrics, ThresholdSearch
 from buildetect.lightning.data.building_data import BuildingDataModule
 from buildetect.models.image_feature_extractor import ImageFeatureExtractor
 
@@ -30,7 +30,7 @@ def get_loss_pos_weight(metadata: pd.DataFrame) -> torch.Tensor:
     avg_ratio = building_ratios.mean()
 
     logger.info(f"bce-loss positive label weight: {avg_ratio:.4f}")
-    return torch.tensor(avg_ratio)
+    return torch.tensor(avg_ratio, dtype=torch.float32)
 
 
 class LightningImageSequenceClassifier(L.LightningModule):
@@ -61,6 +61,8 @@ class LightningImageSequenceClassifier(L.LightningModule):
 
         self.update_metrics_every = 10
 
+        self.threshold_search = ThresholdSearch()
+        self.decision_threshold = 0.5
         self._init_metrics()
 
     def _init_metrics(self):
@@ -77,12 +79,17 @@ class LightningImageSequenceClassifier(L.LightningModule):
         loss_pos_weight = get_loss_pos_weight(dataloader.dataset.image_metadata)
         self.loss.pos_weight = loss_pos_weight.to(self.device)
 
+    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        self.decision_threshold = float(checkpoint.get("decision_threshold", 0.5))
+
     def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        checkpoint["decision_threshold"] = self.decision_threshold
         data = self.trainer.datamodule
         if isinstance(data, BuildingDataModule):
             checkpoint["building_splits"] = data.split_ids
             checkpoint["image_data_settings"] = {
                 "image_size": data.image_size,
+                "construction_cutoff": data.construction_cutoff,
                 "buffer_size": data.buffer_size,
                 "validated_annotations_path": (
                     str(data.validated_annotations_path) if data.validated_annotations_path else None
@@ -101,13 +108,12 @@ class LightningImageSequenceClassifier(L.LightningModule):
 
     def _shared_step(
         self, batch: BuildingImageSequenceBatch, batch_idx: int, stage: str
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         images = batch["image"]
         img_ages = batch["img_age_norm"]
-        targets = torch.cond(
-            self.use_soft_labels,
-            lambda: batch["is_constructed_confidence"],
-            lambda: batch["is_constructed"].float(),
+        targets = (
+            batch["is_constructed_confidence"]
+            if self.use_soft_labels else batch["is_constructed"].float()
         )
         lengths = batch["lengths"]
 
@@ -129,25 +135,22 @@ class LightningImageSequenceClassifier(L.LightningModule):
         output_probs, _ = pad_packed_sequence(packed_outputs, batch_first=True)
         output_probs = torch.sigmoid(output_probs)  # [B, T]
 
-        preds = (torch.sigmoid(masked_outputs) > 0.5).int()
-        targets_out = masked_targets
-
         # metrics
         if stage == "train":
             if batch_idx % self.update_metrics_every == 0:
                 self.train_metrics.update(batch, output_probs)
         elif stage == "val":
+            self.threshold_search.update(batch, output_probs)
             self.val_metrics.update(batch, output_probs)
         elif stage == "test":
-            self.test_metrics.update(batch, output_probs)
+            self.test_metrics.update(batch, output_probs, self.decision_threshold)
 
-        return loss, preds, targets_out
-
+        return loss
 
     def training_step(
         self, batch: BuildingImageSequenceBatch, batch_idx: int
     ) -> torch.Tensor:
-        loss, preds, targets = self._shared_step(batch, batch_idx, "train")
+        loss = self._shared_step(batch, batch_idx, "train")
         self.log(
             "train_loss",
             loss,
@@ -161,7 +164,7 @@ class LightningImageSequenceClassifier(L.LightningModule):
     def validation_step(
         self, batch: BuildingImageSequenceBatch, batch_idx: int
     ) -> torch.Tensor:
-        loss, preds, targets = self._shared_step(batch, batch_idx, "val")
+        loss = self._shared_step(batch, batch_idx, "val")
         self.log(
             "val_loss",
             loss,
@@ -175,7 +178,7 @@ class LightningImageSequenceClassifier(L.LightningModule):
     def test_step(
         self, batch: BuildingImageSequenceBatch, batch_idx: int
     ) -> torch.Tensor:
-        loss, preds, targets = self._shared_step(batch, batch_idx, "test")
+        loss = self._shared_step(batch, batch_idx, "test")
         self.log(
             "test_loss",
             loss,
@@ -200,6 +203,13 @@ class LightningImageSequenceClassifier(L.LightningModule):
             prog_bar = name in ["binary_f1score", "first_construction_index_accuracy"]
             self.log(f"val_{name}", value, on_epoch=True, prog_bar=prog_bar)
 
+        if not self.trainer.sanity_checking and self.trainer.state.fn == "fit":
+            scores = self.threshold_search.compute()
+            index = int(scores.argmax())
+            self.decision_threshold = self.threshold_search.thresholds[index]
+            self.log("val_tuned_accuracy", scores[index], prog_bar=True)
+            self.log("val_decision_threshold", self.decision_threshold)
+        self.threshold_search.reset()
         self.val_metrics.reset()
 
     def on_test_epoch_end(self) -> None:
@@ -212,13 +222,8 @@ class LightningImageSequenceClassifier(L.LightningModule):
         # Reset all metrics
         self.test_metrics.reset()
 
-    # def configure_optimizers(self):
-    #     optimizer = torch.optim.Adam(
-    #         self.parameters(),
-    #         lr=self.lr,
-    #         weight_decay=self.weight_decay,
-    #     )
-    #     return optimizer
+    def configure_optimizers(self):
+        return torch.optim.Adam(self.parameters(), lr=self.lr, weight_decay=self.weight_decay)
 
     def to_onnx(
         self,
@@ -259,7 +264,7 @@ class LightningImageSequenceClassifier(L.LightningModule):
 
 
 def cli():
-    return LightningCLI(
+    LightningCLI(
         LightningImageSequenceClassifier,
         BuildingDataModule,
         trainer_defaults={
@@ -300,7 +305,12 @@ def export():
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     model = restore_classifier(checkpoint)
     image_size = checkpoint.get("image_data_settings", {}).get("image_size", 224)
-    model.to_onnx(dest, image_size=image_size)
+    import onnx
+
+    model.to_onnx(dest, image_size=image_size, dynamo=False)
+    graph = onnx.load(dest)
+    graph.metadata_props.add(key="decision_threshold", value=str(model.decision_threshold))
+    onnx.save(graph, dest)
 
     logger.info(f"Model exported to {dest}")
 

@@ -16,6 +16,35 @@ def get_name(cls_name: str) -> str:
     ).lower()
 
 
+class ThresholdSearch(Metric):
+    """Count exact first-frame matches per cutoff, preferring ties near 0.5."""
+
+    thresholds = tuple(
+        x / 1000 for x in sorted(range(250, 751, 25), key=lambda x: (abs(x - 500), x))
+    )
+
+    def __init__(self):
+        super().__init__()
+        counts = torch.zeros(len(self.thresholds), dtype=torch.long)
+        self.add_state("correct", default=counts, dist_reduce_fx="sum")
+        self.add_state("total", default=torch.tensor(0), dist_reduce_fx="sum")
+
+    def update(self, batch, probabilities):
+        steps = probabilities.size(1)
+        positions = torch.arange(steps, device=probabilities.device)
+        valid = positions < batch["lengths"][:, None]
+        # Use the same sentinel for sequences without a positive frame.
+        target = torch.where(valid & batch["is_constructed"], positions, steps).amin(1)
+        cuts = torch.tensor(self.thresholds, device=probabilities.device)
+        positive = probabilities.float().unsqueeze(-1) > cuts
+        first = torch.where(valid.unsqueeze(-1) & positive, positions[:, None], steps).amin(1)
+        self.correct += (first == target[:, None]).sum(0)
+        self.total += probabilities.size(0)
+
+    def compute(self):
+        return self.correct / self.total
+
+
 class FirstConstructionIndexAccuracy(Metric):
     """Compute exact accuracy for first construction index prediction per building."""
 
@@ -353,9 +382,10 @@ class BuildingEvaluationMetrics:
         for metric in self.metrics:
             metric.reset()
 
-    def update(self, batch: BuildingImageSequenceBatch, predictions: torch.Tensor):
+    def update(self, batch: BuildingImageSequenceBatch, predictions: torch.Tensor, threshold: float = 0.5):
+        labels = predictions.gt(threshold).float()
         for metric in self.metrics:
-            metric.update(batch, predictions)
+            metric.update(batch, predictions if getattr(metric, "name", None) == "BinaryAUROC" else labels)
 
     def compute(self) -> dict[str, torch.Tensor]:
         results = {}

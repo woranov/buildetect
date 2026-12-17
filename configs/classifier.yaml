@@ -1,0 +1,43 @@
+seed_everything: 42
+trainer:
+  max_epochs: 2
+  logger:
+    class_path: lightning.pytorch.loggers.TensorBoardLogger
+    init_args:
+      save_dir: .
+      name: lightning_logs
+  callbacks:
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args:
+        monitor: val_tuned_accuracy
+        mode: max
+        save_top_k: 1
+        save_last: true
+        filename: best
+model:
+  lr: 0.0001
+  weight_decay: 0.0
+  use_soft_labels: false
+  feature_model:
+    class_path: buildetect.models.image_feature_extractor.ImageFeatureExtractor
+    init_args:
+      pretrained_cnn: resnet18
+      pretrained_cnn_weights: DEFAULT
+      cnn_trainable_layers: -1
+      input_channels: 3
+      reverse_chronological_order: true
+      lstm_hidden_dim: 256
+      lstm_layers: 1
+      lstm_bidirectional: true
+      lstm_type: LSTM
+      use_image_age: false
+      dropout: 0.0
+data:
+  image_size: 224
+  buffer_size: 4
+  add_polygon_mask: false
+  construction_cutoff: "07-02"
+  batch_size: 16
+  num_workers: 1
+  test_size: 0.2
+  random_state: 42

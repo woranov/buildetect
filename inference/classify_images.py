@@ -18,7 +18,7 @@ PROVIDERS = ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 
 def model_fn(model_dir: str | None = None) -> onnxruntime.InferenceSession:
-    path = Path(model_dir or ".") / "sample-model.onnx"
+    path = Path(model_dir or ".") / "model.onnx"
     return onnxruntime.InferenceSession(path, providers=PROVIDERS)
 
 
@@ -43,6 +43,8 @@ def predict_fn(data: pd.DataFrame, model: onnxruntime.InferenceSession) -> pd.Da
     )
     ordered = pd.concat(batch["data"]).drop(columns=["image"])
     ordered["probabilities"] = np.concatenate([probs.numpy() for probs in probabilities])
+    metadata = model.get_modelmeta().custom_metadata_map
+    ordered["pred_label"] = ordered["probabilities"].gt(float(metadata.get("decision_threshold", 0.5)))
     return ordered.sort_index(kind="stable")
 
 
@@ -76,24 +78,3 @@ def output_fn(predictions: pd.DataFrame, content_type: str) -> bytes:
         return predictions.to_csv(index=False).encode("utf-8")
     else:
         raise ValueError(f"Content type {content_type} is not supported.")
-
-
-def demo_predict():
-    # simulate prediction pipeline
-
-    input_data = preprocess.demo_input()
-    feather_buf = BytesIO()
-    input_data.to_feather(feather_buf)
-    input_feather_bytes = feather_buf.getvalue()
-
-    model = model_fn()
-    df = input_fn(input_feather_bytes, "application/json+feather")
-    preds = predict_fn(df, model)
-    out = output_fn(preds, "application/json")
-    return preds, out
-
-
-if __name__ == "__main__":
-    # python -i -m inference.classify_images
-    res, res_bytes = demo_predict()
-    print(res)

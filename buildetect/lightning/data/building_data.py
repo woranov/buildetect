@@ -42,6 +42,7 @@ class BuildingDataModule(L.LightningDataModule):
         load_imgs_via_zip: bool = False,
         test_size: float = 0.2,
         random_state: int = 42,
+        construction_cutoff: str | None = None,
         split_ids: dict[str, list[str]] | None = None,
     ):
         super().__init__()
@@ -68,6 +69,7 @@ class BuildingDataModule(L.LightningDataModule):
         self.load_imgs_via_zip = load_imgs_via_zip
         self.test_size = test_size
         self.random_state = random_state
+        self.construction_cutoff = construction_cutoff
         self.split_ids = split_ids
 
     def prepare_data(self):
@@ -87,6 +89,12 @@ class BuildingDataModule(L.LightningDataModule):
             buffer_size=self.buffer_size,
         )
         building_df = building_df.loc[building_df.index.isin(image_df.index.get_level_values("building_id"))]
+        if self.construction_cutoff:
+            # Keep partial photo dates comparable without inventing a day or month.
+            cutoff = pd.Timestamp(f"2001-{self.construction_cutoff}").strftime("-%m-%d")
+            years = image_df["construction_year"].astype("Int64").astype("string")
+            photos = image_df.index.get_level_values("date").to_series(index=image_df.index)
+            image_df = image_df.assign(is_constructed=(photos >= years + cutoff).fillna(False).astype(bool))
         validated_df = None
         filter_building_ids: list[str] | None = None
 

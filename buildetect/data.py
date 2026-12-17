@@ -1,5 +1,4 @@
 import gc
-import os
 from collections.abc import Callable
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -177,18 +176,6 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
     def buffer_dir(self):
         return self.images_dir / str(self.buffer_size)
 
-    @cached_property
-    def image_paths(self) -> list[Path]:
-        paths = (
-            str(self.buffer_dir)
-            + os.path.sep
-            + self.image_metadata.index.get_level_values("building_id").astype(str)
-            + os.path.sep
-            + self.image_metadata["filename"]
-        )
-
-        return paths.map(Path).tolist()
-
     @lru_cache(maxsize=16)
     def get_building_img_zip(self, building_id: str) -> ZipFile:
         zip_path = self.buffer_dir / f"{building_id}.zip"
@@ -197,7 +184,8 @@ class BuildingImageDataset(Dataset[BuildingImageData]):
 
     def get_image(self, idx: int) -> Image.Image:
         if not self.load_imgs_via_zip:
-            img_path = self.image_paths[idx]
+            row = self.image_metadata.iloc[idx]
+            img_path = self.buffer_dir / str(row.name[0]) / row["filename"]
             img = Image.open(img_path).convert("RGB")
             return img
         else:
@@ -381,7 +369,7 @@ def collate_building_series(
         for item in series_data:
             current_series_images.append(item["image"])
             current_series_dates.append(item["date"])
-            current_series_is_constructed.append(item["is_constructed"])
+            current_series_is_constructed.append(bool(item["is_constructed"]))
             current_series_is_constructed_confidence.append(
                 item["is_constructed_confidence"]
             )
