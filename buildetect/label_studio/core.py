@@ -1,12 +1,9 @@
-import asyncio
 import hashlib
-import json
 import logging
 import os
 from pathlib import Path
 from typing import Any, NamedTuple, TypedDict, cast
 
-import numpy as np
 from label_studio_sdk import (
     LocalFilesExportStorage,
     LocalFilesImportStorage,
@@ -18,16 +15,12 @@ from label_studio_sdk.client import AsyncLabelStudio
 from label_studio_sdk.core import RequestOptions
 from label_studio_sdk.core.jsonable_encoder import jsonable_encoder
 from label_studio_sdk.label_interface.objects import PredictionValue
-from label_studio_sdk.projects.client_ext import ProjectExt
 from PIL import Image
-from tqdm.auto import tqdm
 
 from buildetect import BASE_DIR
 from buildetect.data import (
-    BuildingImageDataset,
     BuildingImageSequenceDataset,
 )
-from buildetect.evaluation.classifier_evaluation import EvaluationExport
 from buildetect.label_studio.settings import LABELSTUDIO_API_KEY, LABELSTUDIO_HOST
 
 logger = logging.getLogger(__name__ if __name__ != "__main__" else __package__)

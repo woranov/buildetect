@@ -135,7 +135,7 @@ def create_single_task(
                 width=f"{biggest_width}px",
                 pred=get_prediction_kind(i),
             ),
-            "selected": i == first_constructed_idx,
+            "selected": i == (pred_img_idx if pred_img_idx is not None else first_constructed_idx),
         }
         for i, data in enumerate(eval_result["image_data"])
     ]

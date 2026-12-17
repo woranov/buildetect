@@ -3,90 +3,55 @@ import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, TypedDict
 
 import pandas as pd
-from label_studio_sdk.client import AsyncLabelStudio
 from tqdm.contrib.concurrent import thread_map
 
-from buildetect.label_studio.core import (
-    GLOBAL_REQUEST_OPTIONS,
-    BuildingTaskData,
-    get_project_by_name,
-)
-from buildetect.label_studio.settings import LABELSTUDIO_API_KEY, LABELSTUDIO_HOST
+from buildetect.label_studio.provenance import ACCEPTED, DIRECT, evidence
 
 logger = logging.getLogger(__name__ if __name__ != "__main__" else __package__)
-async_client = AsyncLabelStudio(base_url=LABELSTUDIO_HOST, api_key=LABELSTUDIO_API_KEY)
 
 
-class AnnotationExportEntry(TypedDict):
-    """Dict mapping of Label Studio's annotation export"""
-
-    id: str
-    type: str
-    value: dict[str, Any]
-    origin: str
-    to_name: str
-    from_name: str
+def process_annotation_export(path: Path) -> dict:
+    annotation = json.loads(path.read_bytes())
+    row = evidence(annotation, annotation["task"])
+    row["source"] = str(path)
+    return row
 
 
-class AnnotationExportTask(TypedDict):
-    id: int
-    data: BuildingTaskData
-
-
-class AnnotationExport(TypedDict):
-    """Dict mapping of Label Studio's annotation export"""
-
-    id: str
-    result: list[AnnotationExportEntry]
-    created_username: str
-    created_ago: str
-    completed_by: dict[str, Any]
-    task: AnnotationExportTask
-
-
-class BuildingImagesAnnotation(TypedDict):
-    building_id: str
-    first_construction_date: str
-    series_contains_deconstructed_building: bool
-    source: str
-
-
-def process_annotation_export(path: Path) -> BuildingImagesAnnotation:
-    with open(path, encoding="utf-8") as f:
-        annotation: AnnotationExport = json.load(f)
-
-    found_date_annotation: str | None = None
-    found_deconstructed_annotation: bool | None = None
-
-    for entry in annotation["result"]:
-        if entry["from_name"] == "images":
-            found_date_annotation = entry["value"]["choices"][0]
-        elif entry["from_name"] == "contains_deconstructed":
-            found_deconstructed_annotation = (
-                entry["value"]["choices"][0] == "has_unconstructed"
-            )
-
-    if found_date_annotation is None:
-        raise ValueError(
-            f"Annotation {annotation['id']} does not contain a date annotation."
+def write_exports(path: Path) -> None:
+    files = sorted(
+        p for p in path.iterdir() if p.is_file() and not p.name.startswith(".")
+    )
+    if not files:
+        logger.info("No exported annotations in %s", path)
+        return
+    df = pd.DataFrame(thread_map(process_annotation_export, files, max_workers=8))
+    # Preserve all submissions, including skipped tasks and conflicting dates.
+    df.to_csv(path.parent / "annotation_provenance.csv", index=False)
+    # Keep a one-row-per-building compatibility export for viewing. Do not let
+    # filesystem order select a copied prediction over an individual submission.
+    entries = df[df.review_kind != "skipped"].copy()
+    if entries.building_id.duplicated().any():
+        logger.warning(
+            "Multiple annotations per building. See annotation_provenance.csv for all records."
         )
-    if found_deconstructed_annotation is None:
-        raise ValueError(
-            f"Annotation {annotation['id']} does not contain a deconstructed annotation."
-        )
-
-    return BuildingImagesAnnotation(
-        building_id=annotation["task"]["data"]["building_id"],
-        first_construction_date=found_date_annotation,
-        series_contains_deconstructed_building=found_deconstructed_annotation,
-        source=str(path),
+    entries["_priority"] = entries.review_kind.map({DIRECT: 0, ACCEPTED: 1}).fillna(2)
+    entries = entries.sort_values(
+        ["_priority", "created_at", "annotation_id"], ascending=[True, False, False]
+    )
+    entries.drop_duplicates("building_id").drop(columns="_priority").to_csv(
+        path.parent / "annotations.csv", index=False
     )
 
 
 async def async_main(project_name: str, skip_sync: bool = False) -> int:
+    from buildetect.label_studio.core import (
+        GLOBAL_REQUEST_OPTIONS,
+        async_client,
+        get_project_by_name,
+    )
+
     project = await get_project_by_name(project_name)
     if not project or project.id is None:
         logger.error(f"Project '{project_name}' not found.")
@@ -114,10 +79,8 @@ async def async_main(project_name: str, skip_sync: bool = False) -> int:
     last_sync = export_storage.last_sync
     now = datetime.now(timezone.utc)  # noqa: UP017
 
-    if (
-        last_sync is None
-        or (now - last_sync).total_seconds() > 60 * 5
-        and not skip_sync
+    if not skip_sync and (
+        last_sync is None or (now - last_sync).total_seconds() > 60 * 5
     ):
         logger.info("Syncing export storage...")
         try:
@@ -135,23 +98,7 @@ async def async_main(project_name: str, skip_sync: bool = False) -> int:
         logger.error("Export storage has never been synced.")
         return 1
 
-    path = Path(export_storage.path)
-    paths = list(path.iterdir())
-
-    annotations = thread_map(process_annotation_export, paths, max_workers=8)
-
-    df = pd.DataFrame(annotations)
-
-    dup = df.duplicated(subset=["building_id"], keep=False)
-    if dup.any():
-        logger.warning(
-            "Found duplicate building ids in annotations (possibly due to duplicate tasks)."
-        )
-
-    df = df.drop_duplicates(subset=["building_id"])
-
-    df.to_csv(path.parent / "annotations.csv", index=False)
-
+    write_exports(Path(export_storage.path))
     return 0
 
 
