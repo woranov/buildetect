@@ -2,6 +2,20 @@
 
 ResNet-18 + bidirectional LSTM for predicting when a building first appears in a sequence of orthophotos.
 
+## Results
+
+3,303 held-out buildings, 47,596 photos. Threshold selected on validation data (0.40).
+
+| Test metric | Result | Buildings |
+| --- | ---: | ---: |
+| Exact first photo | 70.87% | 3,303 |
+| Within one photo | 87.68% | 3,303 |
+| First photo RMSE | 13.38 years | 3,280 |
+| Construction year RMSE | 25.88 years | 3,302 |
+| Construction year RMSE (1955 onward) | 15.65 years | 2,411 |
+
+The first available photo can postdate construction by decades. RMSE excludes missing dates.
+
 ## Setup
 
 ### Dependencies

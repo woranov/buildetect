@@ -181,7 +181,6 @@ lightning_logs/
 label_tasks/
 label_exports/
 label_data/
-evaluation_results/**/image_predictions.csv
 
 # Local experiment outputs, presentations and source archives
 /evaluation_results/
@@ -192,5 +191,10 @@ evaluation_results/**/image_predictions.csv
 /notes.md
 /uv.lock.bak
 
-/predictions*.parquet
+*.ckpt
+*.pth
+*.pt
+*.onnx
+*.onnx.data
+*.parquet
 /notebooks/.ipynb_checkpoints/
