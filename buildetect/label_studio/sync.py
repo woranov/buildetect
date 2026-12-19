@@ -300,8 +300,9 @@ def create_all_tasks(
         columns={"img_date": "date", "img_filename": "filename"}
     )[["date", "filename"]]
 
+    by_building = img_preds.groupby(level="building_id", sort=False)
     for data in eval_results_data:
-        data["image_data"] = img_preds.loc[data["building_id"]].to_dict(
+        data["image_data"] = by_building.get_group(data["building_id"]).to_dict(
             orient="records"
         )
 

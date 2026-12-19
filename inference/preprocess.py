@@ -143,8 +143,18 @@ class PredictInputBatch(TypedDict):
 def preprocess_batch(
     data: pd.DataFrame, *, image_size: tuple[int, int] = (224, 224), input_channels: int = 4
 ) -> PredictInputBatch:
+    def resize(image: Image.Image) -> Image.Image:
+        # The alpha channel encodes a footprint, not image transparency.
+        rgb = T.functional.resize(image.convert("RGB"), image_size)
+        if input_channels == 4:
+            mask = T.functional.resize(
+                image.getchannel("A"), image_size, T.InterpolationMode.NEAREST
+            )
+            rgb.putalpha(mask)
+        return rgb
+
     transform = T.Compose([
-        T.Resize(image_size),
+        resize,
         T.ToTensor(),
         T.Normalize(
             mean=[0.485, 0.456, 0.406, 0.5][:input_channels],

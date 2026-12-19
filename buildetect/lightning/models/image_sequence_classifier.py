@@ -11,7 +11,10 @@ from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 from buildetect.data import BuildingImageSequenceBatch, BuildingImageSequenceDataset
-from buildetect.evaluation.classification_metrics import BuildingEvaluationMetrics, ThresholdSearch
+from buildetect.evaluation.classification_metrics import (
+    BuildingEvaluationMetrics,
+    ThresholdSearch,
+)
 from buildetect.lightning.data.building_data import BuildingDataModule
 from buildetect.models.image_feature_extractor import ImageFeatureExtractor
 

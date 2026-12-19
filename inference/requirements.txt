@@ -1,7 +1,9 @@
+matplotlib
 numpy
 onnxruntime-gpu
 pandas
 pillow
+pyarrow
 shapely
 torch
 torchvision

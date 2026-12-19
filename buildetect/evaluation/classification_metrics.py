@@ -145,7 +145,7 @@ class FirstConstructionIndexOffByOneAccuracy(Metric):
 
 
 class FirstConstructionDateRMSE(Metric):
-    """Root Mean Squared Error between predicted first construction date and actual first construction date."""
+    """RMSE in calendar years between predicted and reference first photos."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -181,23 +181,13 @@ class FirstConstructionDateRMSE(Metric):
                 real_date_str = sequence_dates[int(real_first_construction_idx)]
                 pred_date_str = sequence_dates[int(pred_first_construction_idx)]
 
-                real_date = to_date(real_date_str)
-                pred_date = to_date(pred_date_str)
-
-                real_year = (
-                    real_date.year + (real_date.timetuple().tm_yday - 1) / 365.25
-                )
-                pred_year = (
-                    pred_date.year + (pred_date.timetuple().tm_yday - 1) / 365.25
-                )
-
-                error = abs(real_year - pred_year)
+                error = to_date(pred_date_str).year - to_date(real_date_str).year
                 self.sum_squared_error += float(error**2)
                 self.total += 1
 
     def compute(self):
         if self.total == 0:
-            return torch.tensor(0.0)
+            return self.sum_squared_error.new_tensor(float("nan"))
         return torch.sqrt(torch.div(self.sum_squared_error, self.total))
 
 
